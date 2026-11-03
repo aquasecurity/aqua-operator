@@ -143,9 +143,9 @@ var _ = BeforeSuite(func() {
 	Expect(err).ToNot(HaveOccurred())
 
 	err = (&aquakubeenforcer.AquaKubeEnforcerReconciler{
-		Client: mgr.GetClient(),
-		Scheme: scheme.Scheme,
-		Certs:  aquakubeenforcer.GetKECerts(),
+		Client:   mgr.GetClient(),
+		Scheme:   scheme.Scheme,
+		Recorder: mgr.GetEventRecorderFor("aquakubeenforcer-controller"),
 	}).SetupWithManager(mgr)
 	Expect(err).ToNot(HaveOccurred())
 

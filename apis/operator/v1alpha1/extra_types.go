@@ -107,6 +107,9 @@ const (
 	// AquaDeploymentStateRunning done
 	AquaDeploymentStateRunning AquaDeploymentState = "Running"
 
+	// AquaDeploymentStateFailed The deployment stopped on an error that needs a change to the CR
+	AquaDeploymentStateFailed AquaDeploymentState = "Failed"
+
 	// AquaEnforcerUpdatePendingApproval Waiting for approval to update enforcer
 	AquaEnforcerUpdatePendingApproval AquaDeploymentState = "Pending Approval for Enforcers Update"
 
