@@ -1,0 +1,21 @@
+apiVersion: aquasecurity.github.io/v1alpha1
+kind: AquaTrivy
+metadata:
+  name: aqua
+  namespace: aqua
+spec:
+  infra:
+    serviceAccount: trivy-operator
+    version: "0.37.0"
+    requirements: false
+  config:
+    imagePullSecret: aqua-registry
+  image:
+    registry: docker.io/aquasec
+    repository: trivy-operator
+    tag: "0.37.0"
+    pullPolicy: IfNotPresent
+  deploy:
+    replicas: 1
+  operator_cluster_compliance_enabled: "false"
+

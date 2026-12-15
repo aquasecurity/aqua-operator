@@ -45,7 +45,12 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -89,6 +94,7 @@ type KubeEnforcerCertificates struct {
 //+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingwebhookconfigurations,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=security.openshift.io,resources=securitycontextconstraints,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -176,6 +182,13 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	instance.Spec.Infrastructure = common.UpdateAquaInfrastructure(instance.Spec.Infrastructure, consts.AquaKubeEnforcerClusterRoleBidingName, instance.Namespace)
 
+	if strings.ToLower(instance.Spec.Infrastructure.Platform) == consts.OpenShiftPlatform {
+		_, err = r.reconcileKubeEnforcerSCC(instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+	}
+
 	_, err = r.addKubeEnforcerClusterRole(instance)
 	if err != nil {
 		return reconcile.Result{}, err
@@ -247,8 +260,48 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return reconcile.Result{}, err
 	}
 
-	if instance.Spec.DeployStarboard != nil {
+	if instance.Spec.DeployTrivy != nil {
+		_, err = r.installAquaTrivy(instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		err = r.removeAquaStarboard(instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+	} else if instance.Spec.DeployStarboard != nil {
 		r.installAquaStarboard(instance)
+	} else {
+		// default to Trivy if no scanner specified
+		defaultService := &operatorv1alpha1.AquaService{
+			Replicas: 1,
+			ImageData: &operatorv1alpha1.AquaImage{
+				Registry:   "docker.io/aquasec",
+				Repository: "trivy-operator",
+				PullPolicy: "IfNotPresent",
+				Tag:        consts.TrivyVersion,
+			},
+		}
+		instance.Spec.DeployTrivy = &operatorv1alpha1.AquaTrivyDetails{
+			AllowAnyVersion: true,
+			Infrastructure: &operatorv1alpha1.AquaInfrastructure{
+				Version:        consts.TrivyVersion,
+				ServiceAccount: consts.TrivyServiceAccount,
+			},
+			Config: operatorv1alpha1.AquaStarboardConfig{
+				ImagePullSecret: "aqua-registry",
+			},
+			TrivyService: defaultService,
+			ImageData:    defaultService.ImageData,
+		}
+		_, err = r.installAquaTrivy(instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		err = r.removeAquaStarboard(instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
 	}
 
 	return ctrl.Result{}, nil
@@ -676,6 +729,75 @@ func (r *AquaKubeEnforcerReconciler) createAquaServiceAccount(cr *operatorv1alph
 	return reconcile.Result{Requeue: true}, nil
 }
 
+func (r *AquaKubeEnforcerReconciler) reconcileKubeEnforcerSCC(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
+	reqLogger := log.WithValues("KubeEnforcer Requirements Phase", "Reconcile KubeEnforcer SCC")
+	reqLogger.Info("Start reconciling aqua kube-enforcer SCC")
+
+	enforcerHelper := newAquaKubeEnforcerHelper(cr)
+	desired := enforcerHelper.CreateKubeEnforcerSCC(cr)
+
+	found := &unstructured.Unstructured{}
+	found.SetGroupVersionKind(desired.GroupVersionKind())
+	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: desired.GetName()}, found)
+	if err != nil && errors.IsNotFound(err) {
+		reqLogger.Info("Creating a new SCC", "SCC.Name", desired.GetName())
+		if err := r.Client.Create(context.TODO(), desired); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{}, nil
+	} else if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	// SCC exists - make sure it still admits the KubeEnforcer service account. Users added to it
+	// by hand are kept.
+	desiredUsers, _, err := unstructured.NestedStringSlice(desired.Object, "users")
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	foundUsers, _, err := unstructured.NestedStringSlice(found.Object, "users")
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	missing := false
+	for _, user := range desiredUsers {
+		if !sets.NewString(foundUsers...).Has(user) {
+			foundUsers = append(foundUsers, user)
+			missing = true
+		}
+	}
+	if missing {
+		if err := unstructured.SetNestedStringSlice(found.Object, foundUsers, "users"); err != nil {
+			return reconcile.Result{}, err
+		}
+		reqLogger.Info("Updating SCC users", "SCC.Name", found.GetName())
+		if err := r.Client.Update(context.TODO(), found); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{Requeue: true}, nil
+	}
+
+	reqLogger.Info("Skip reconcile: SCC already exists", "SCC.Name", found.GetName())
+	return reconcile.Result{Requeue: true}, nil
+}
+
+// removeKubeEnforcerSCC deletes the KubeEnforcer SCC. It is cluster-scoped and has no owner, so the garbage
+// collector doesn't delete it. Outside OpenShift the SCC kind doesn't exist, which counts as removed.
+func (r *AquaKubeEnforcerReconciler) removeKubeEnforcerSCC() error {
+	scc := &unstructured.Unstructured{}
+	scc.SetGroupVersionKind(schema.GroupVersionKind{Group: "security.openshift.io", Version: "v1", Kind: "SecurityContextConstraints"})
+	scc.SetName(consts.AquaKubeEnforcerSCCName)
+	err := r.Client.Delete(context.TODO(), scc)
+	if err == nil {
+		log.Info("Successfully removed SCC", "SCC.Name", consts.AquaKubeEnforcerSCCName)
+		return nil
+	}
+	if errors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	return err
+}
+
 func (r *AquaKubeEnforcerReconciler) addKubeEnforcerRole(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
 	reqLogger := log.WithValues("KubeEnforcer Requirements Phase", "Create Aqua KubeEnforcer Role")
 	reqLogger.Info("Start creating kube-enforcer role")
@@ -772,6 +894,12 @@ func (r *AquaKubeEnforcerReconciler) addKEValidatingWebhook(cr *operatorv1alpha1
 	// Log the validatingWebhookTimeout value from the CRD before passing it to the helper function
 	reqLogger.Info("ValidatingWebhookTimeout from CRD", "validatingWebhookTimeout", cr.Spec.ValidatingWebhookTimeout)
 
+	validatingWebhookTimeout := cr.Spec.ValidatingWebhookTimeout
+	if validatingWebhookTimeout < 1 || validatingWebhookTimeout > 30 {
+		reqLogger.Info("ValidatingWebhookTimeout out of range; overriding to 15 seconds", "validatingWebhookTimeout", validatingWebhookTimeout, "overriddenTimeout", 15)
+		validatingWebhookTimeout = 15
+	}
+
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	validWebhook := enforcerHelper.CreateValidatingWebhook(
 		cr.Name,
@@ -780,7 +908,7 @@ func (r *AquaKubeEnforcerReconciler) addKEValidatingWebhook(cr *operatorv1alpha1
 		"ke-validatingwebhook",
 		consts.AquaKubeEnforcerClusterRoleBidingName,
 		r.Certs.CACert,
-		cr.Spec.MutatingWebhookTimeout,
+		validatingWebhookTimeout,
 	)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
@@ -795,6 +923,7 @@ func (r *AquaKubeEnforcerReconciler) addKEValidatingWebhook(cr *operatorv1alpha1
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New ValidatingWebhookConfiguration", "ValidatingWebhook.Namespace", validWebhook.Namespace, "ClusterRoleBinding.Name", validWebhook.Name)
 		err = r.Client.Create(context.TODO(), validWebhook)
 		if err != nil {
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create ValidatingWebhookConfiguration", "ValidatingWebhook.Namespace", validWebhook.Namespace, "ValidatingWebhook.Name", validWebhook.Name)
 			return reconcile.Result{Requeue: true}, nil
 		}
 		return reconcile.Result{}, nil
@@ -814,6 +943,12 @@ func (r *AquaKubeEnforcerReconciler) addKEMutatingWebhook(cr *operatorv1alpha1.A
 	// Log the MutatingWebhookTimeout value from the CRD before passing it to the helper function
 	reqLogger.Info("MutatingWebhookTimeout from CRD", "mutatingWebhookTimeout", cr.Spec.MutatingWebhookTimeout)
 
+	mutatingWebhookTimeout := cr.Spec.MutatingWebhookTimeout
+	if mutatingWebhookTimeout < 1 || mutatingWebhookTimeout > 30 {
+		reqLogger.Info("MutatingWebhookTimeout out of range; overriding to 15 seconds", "mutatingWebhookTimeout", mutatingWebhookTimeout, "overriddenTimeout", 15)
+		mutatingWebhookTimeout = 15
+	}
+
 	// Define a new MutatingWebhookConfiguration object
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	mutateWebhook := enforcerHelper.CreateMutatingWebhook(
@@ -823,7 +958,7 @@ func (r *AquaKubeEnforcerReconciler) addKEMutatingWebhook(cr *operatorv1alpha1.A
 		"ke-mutatingwebhook",
 		consts.AquaKubeEnforcerClusterRoleBidingName,
 		r.Certs.CACert,
-		cr.Spec.MutatingWebhookTimeout,
+		mutatingWebhookTimeout,
 	)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
@@ -838,6 +973,7 @@ func (r *AquaKubeEnforcerReconciler) addKEMutatingWebhook(cr *operatorv1alpha1.A
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New MutatingWebhookConfiguration", "MutatingWebhook.Namespace", mutateWebhook.Namespace, "MutatingWebhook.Name", mutateWebhook.Name, "MutatingWebhook.Timeout")
 		err = r.Client.Create(context.TODO(), mutateWebhook)
 		if err != nil {
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create MutatingWebhookConfiguration", "MutatingWebhook.Namespace", mutateWebhook.Namespace, "MutatingWebhook.Name", mutateWebhook.Name)
 			return reconcile.Result{Requeue: true}, nil
 		}
 		return reconcile.Result{}, nil
@@ -873,7 +1009,9 @@ func (r *AquaKubeEnforcerReconciler) addKEConfigMap(cr *operatorv1alpha1.AquaKub
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	cr.Spec.ConfigMapChecksum += hash
+	// KE looks for the scanner only when it starts, so the scanner is part of the checksum: a switch
+	// between Starboard and Trivy restarts the KE pod, and KE then writes the policies for the new scanner
+	cr.Spec.ConfigMapChecksum += hash + keScanner(cr)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
 	if err := controllerutil.SetControllerReference(cr, configMap, r.Scheme); err != nil {
@@ -1140,10 +1278,104 @@ func (r *AquaKubeEnforcerReconciler) installAquaStarboard(cr *operatorv1alpha1.A
 	return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, nil
 }
 
+// keScanner names the scanner the KubeEnforcer installs: Starboard only when the CR has a starboard
+// section and no trivy section, otherwise Trivy (the same choice Reconcile makes)
+func keScanner(cr *operatorv1alpha1.AquaKubeEnforcer) string {
+	if cr.Spec.DeployTrivy == nil && cr.Spec.DeployStarboard != nil {
+		return "starboard"
+	}
+	return "trivy"
+}
+
+// removeAquaStarboard deletes the AquaStarboard this KubeEnforcer created before it moved to Trivy, so
+// starboard-operator and trivy-operator don't run side by side. An AquaStarboard the KubeEnforcer
+// doesn't control is left alone.
+func (r *AquaKubeEnforcerReconciler) removeAquaStarboard(cr *operatorv1alpha1.AquaKubeEnforcer) error {
+	found := &v1alpha1.AquaStarboard{}
+	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, found)
+	if errors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(found, cr) {
+		return nil
+	}
+
+	log.Info("Aqua KubeEnforcer: Removing AquaStarboard, Trivy replaces it", "AquaStarboard.Namespace", found.Namespace, "AquaStarboard.Name", found.Name)
+	return client.IgnoreNotFound(r.Client.Delete(context.TODO(), found))
+}
+
+// Trivy functions
+func (r *AquaKubeEnforcerReconciler) installAquaTrivy(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
+	reqLogger := log.WithValues("KubeEnforcer AquaTrivy Phase", "Install Aqua Trivy")
+	reqLogger.Info("Start installing AquaTrivy")
+
+	aquaTrivyHelper := newAquaKubeEnforcerHelper(cr)
+	aquatrivy := aquaTrivyHelper.newTrivy(cr)
+
+	// Fill in the infra defaults the AquaTrivy controller writes back, so the spec comparison below doesn't
+	// rewrite the AquaTrivy on every reconcile. The platform comes from the KubeEnforcer, which has it set.
+	infra := aquatrivy.Spec.Infrastructure.DeepCopy()
+	if infra != nil && len(infra.Platform) == 0 {
+		infra.Platform = cr.Spec.Infrastructure.Platform
+	}
+	aquatrivy.Spec.Infrastructure = common.UpdateAquaInfrastructureFull(infra, aquatrivy.Name, aquatrivy.Namespace, "trivy")
+
+	if err := controllerutil.SetControllerReference(cr, aquatrivy, r.Scheme); err != nil {
+		return reconcile.Result{}, err
+	}
+
+	found := &v1alpha1.AquaTrivy{}
+	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: aquatrivy.Name, Namespace: aquatrivy.Namespace}, found)
+	if err != nil && errors.IsNotFound(err) {
+		reqLogger.Info("Creating a New Aqua AquaTrivy", "AquaTrivy.Namespace", aquatrivy.Namespace, "AquaTrivy.Name", aquatrivy.Name)
+		err = r.Client.Create(context.TODO(), aquatrivy)
+		if err != nil {
+			return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, err
+		}
+		return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, nil
+	} else if err != nil {
+		return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, err
+	}
+
+	if found != nil {
+		size := aquatrivy.Spec.TrivyService.Replicas
+		if found.Spec.TrivyService.Replicas != size {
+			found.Spec.TrivyService.Replicas = size
+			err = r.Client.Update(context.Background(), found)
+			if err != nil {
+				reqLogger.Error(err, "Aqua Kube-enforcer: Failed to update aqua trivy replicas.", "AquaTrivy.Namespace", found.Namespace, "AquaTrivy.Name", found.Name)
+				return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, err
+			}
+			return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, nil
+		}
+
+		update := !reflect.DeepEqual(aquatrivy.Spec, found.Spec)
+		reqLogger.Info("Checking for AquaTrivy Upgrade", "aquatrivy", aquatrivy.Spec, "found", found.Spec, "update bool", update)
+		if update {
+			found.Spec = *(aquatrivy.Spec.DeepCopy())
+			err = r.Client.Update(context.Background(), found)
+			if err != nil {
+				reqLogger.Error(err, "Aqua Kube-enforcer: Failed to update AquaTrivy.", "Deployment.Namespace", found.Namespace, "Deployment.Name", found.Name)
+				return reconcile.Result{}, err
+			}
+			return reconcile.Result{Requeue: true}, nil
+		}
+	}
+
+	reqLogger.Info("Skip reconcile: Aqua Trivy Exists", "AquaTrivy.Namespace", found.Namespace, "AquaTrivy.Name", found.Name)
+	return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, nil
+}
+
 // finalizers
 
 func (r *AquaKubeEnforcerReconciler) KubeEnforcerFinalizer(cr *operatorv1alpha1.AquaKubeEnforcer) error {
 	reqLogger := log.WithValues("KubeEnforcer Finalizer Phase", "Remove KE-Webhooks")
+
+	if err := r.removeKubeEnforcerSCC(); err != nil {
+		return err
+	}
 	reqLogger.Info("Start removing ValidatingWebhookConfiguration")
 
 	// Check if this ValidatingWebhookConfiguration exists
