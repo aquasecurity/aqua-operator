@@ -46,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -264,6 +265,10 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if err != nil {
 			return reconcile.Result{}, err
 		}
+		err = r.removeAquaStarboard(instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
 	} else if instance.Spec.DeployStarboard != nil {
 		r.installAquaStarboard(instance)
 	} else {
@@ -290,6 +295,10 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			ImageData:    defaultService.ImageData,
 		}
 		_, err = r.installAquaTrivy(instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		err = r.removeAquaStarboard(instance)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
@@ -1265,6 +1274,25 @@ func (r *AquaKubeEnforcerReconciler) installAquaStarboard(cr *operatorv1alpha1.A
 	// AquaStarboard already exists - don't requeue
 	reqLogger.Info("Skip reconcile: Aqua Starboard Exists", "AquaStarboard.Namespace", found.Namespace, "AquaStarboard.Name", found.Name)
 	return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, nil
+}
+
+// removeAquaStarboard deletes the AquaStarboard this KubeEnforcer created before it moved to Trivy, so
+// starboard-operator and trivy-operator don't run side by side. An AquaStarboard the KubeEnforcer
+// doesn't control is left alone.
+func (r *AquaKubeEnforcerReconciler) removeAquaStarboard(cr *operatorv1alpha1.AquaKubeEnforcer) error {
+	found := &v1alpha1.AquaStarboard{}
+	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, found)
+	if errors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(found, cr) {
+		return nil
+	}
+
+	log.Info("Aqua KubeEnforcer: Removing AquaStarboard, Trivy replaces it", "AquaStarboard.Namespace", found.Namespace, "AquaStarboard.Name", found.Name)
+	return client.IgnoreNotFound(r.Client.Delete(context.TODO(), found))
 }
 
 // Trivy functions
