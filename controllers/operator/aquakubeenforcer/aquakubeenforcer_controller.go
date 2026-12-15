@@ -1009,7 +1009,9 @@ func (r *AquaKubeEnforcerReconciler) addKEConfigMap(cr *operatorv1alpha1.AquaKub
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	cr.Spec.ConfigMapChecksum += hash
+	// KE looks for the scanner only when it starts, so the scanner is part of the checksum: a switch
+	// between Starboard and Trivy restarts the KE pod, and KE then writes the policies for the new scanner
+	cr.Spec.ConfigMapChecksum += hash + keScanner(cr)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
 	if err := controllerutil.SetControllerReference(cr, configMap, r.Scheme); err != nil {
@@ -1274,6 +1276,15 @@ func (r *AquaKubeEnforcerReconciler) installAquaStarboard(cr *operatorv1alpha1.A
 	// AquaStarboard already exists - don't requeue
 	reqLogger.Info("Skip reconcile: Aqua Starboard Exists", "AquaStarboard.Namespace", found.Namespace, "AquaStarboard.Name", found.Name)
 	return reconcile.Result{Requeue: true, RequeueAfter: time.Duration(0)}, nil
+}
+
+// keScanner names the scanner the KubeEnforcer installs: Starboard only when the CR has a starboard
+// section and no trivy section, otherwise Trivy (the same choice Reconcile makes)
+func keScanner(cr *operatorv1alpha1.AquaKubeEnforcer) string {
+	if cr.Spec.DeployTrivy == nil && cr.Spec.DeployStarboard != nil {
+		return "starboard"
+	}
+	return "trivy"
 }
 
 // removeAquaStarboard deletes the AquaStarboard this KubeEnforcer created before it moved to Trivy, so
