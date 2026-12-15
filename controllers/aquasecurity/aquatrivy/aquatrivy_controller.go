@@ -175,7 +175,8 @@ func (r *AquaTrivyReconciler) addTrivyDeployment(cr *aquasecurityv1alpha1.AquaTr
 	reqLogger := log.WithValues("Trivy deployment phase", "Create Deployment")
 	reqLogger.Info("Start creating deployment")
 	reqLogger.Info("Aqua Trivy", "cr.Spec.Infrastructure.Version", cr.Spec.Infrastructure.Version)
-	pullPolicy, registry, repository, tag := extra.GetImageData("trivy-operator", cr.Spec.Infrastructure.Version, cr.Spec.TrivyService.ImageData, cr.Spec.AllowAnyVersion)
+	// trivy-operator tags are not Aqua versions; like starboard-operator, never replace them with the Aqua version
+	pullPolicy, registry, repository, tag := extra.GetImageData("trivy-operator", cr.Spec.Infrastructure.Version, cr.Spec.TrivyService.ImageData, true)
 
 	trivyHelper := newAquaTrivyHelper(cr)
 	deployment := trivyHelper.CreateTrivyDeployment(cr,
