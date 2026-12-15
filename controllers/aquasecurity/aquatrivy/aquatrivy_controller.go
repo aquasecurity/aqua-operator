@@ -227,7 +227,7 @@ func (r *AquaTrivyReconciler) addTrivyDeployment(cr *aquasecurityv1alpha1.AquaTr
 		}
 
 		podList := &corev1.PodList{}
-		labelSelector := labels.SelectorFromSet(found.Labels)
+		labelSelector := labels.SelectorFromSet(found.Spec.Selector.MatchLabels)
 		listOps := &client.ListOptions{
 			Namespace:     deployment.Namespace,
 			LabelSelector: labelSelector,
