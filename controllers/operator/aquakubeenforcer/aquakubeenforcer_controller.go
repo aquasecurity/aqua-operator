@@ -1303,6 +1303,14 @@ func (r *AquaKubeEnforcerReconciler) installAquaTrivy(cr *operatorv1alpha1.AquaK
 	aquaTrivyHelper := newAquaKubeEnforcerHelper(cr)
 	aquatrivy := aquaTrivyHelper.newTrivy(cr)
 
+	// Fill in the infra defaults the AquaTrivy controller writes back, so the spec comparison below doesn't
+	// rewrite the AquaTrivy on every reconcile. The platform comes from the KubeEnforcer, which has it set.
+	infra := aquatrivy.Spec.Infrastructure.DeepCopy()
+	if infra != nil && len(infra.Platform) == 0 {
+		infra.Platform = cr.Spec.Infrastructure.Platform
+	}
+	aquatrivy.Spec.Infrastructure = common.UpdateAquaInfrastructureFull(infra, aquatrivy.Name, aquatrivy.Namespace, "trivy")
+
 	if err := controllerutil.SetControllerReference(cr, aquatrivy, r.Scheme); err != nil {
 		return reconcile.Result{}, err
 	}
