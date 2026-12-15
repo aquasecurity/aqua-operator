@@ -58,10 +58,12 @@ const (
 	AquaKubeEnforcerSAClusterReaderRoleBind = "aqua-kube-enforcer-sa-cluster-reader-crb"
 
 	AquaKubeEnforcerFinalizer                          = "aquakubeenforcers.operator.aquasec.com/finalizer"
+	AquaTrivyFinalizer                                 = "aquatrivies.aquasecurity.github.io/finalizer"
 	AquaKubeEnforcerMutantingWebhookConfigurationName  = "kube-enforcer-me-injection-hook-config"
 	AquaKubeEnforcerValidatingWebhookConfigurationName = "kube-enforcer-admission-hook-config"
 	AquaKubeEnforcerClusterRoleName                    = "aqua-kube-enforcer"
 	AquaKubeEnforcerClusterRoleBidingName              = "aqua-kube-enforcer"
+	AquaKubeEnforcerSCCName                            = "aqua-kube-enforcer-scc"
 
 	// AquaStarboardSAClusterReaderRoleBind is Openshift cluster role binding between aqua-starboard-sa and ClusterReaderRole
 	AquaStarboardSAClusterReaderRoleBind = "aqua-starboard-sa-cluster-reader-crb"
@@ -94,7 +96,7 @@ const (
 	StarboardVersion = "0.15.10"
 
 	// TrivyVersion Latest trivy-operator version default
-	TrivyVersion = "0.29.0-ubi9"
+	TrivyVersion = "0.37.0-ubi9"
 
 	// CyberCenterAddress Aqua Cybercenter Address
 	CyberCenterAddress = "https://cybercenter5.aquasec.com"

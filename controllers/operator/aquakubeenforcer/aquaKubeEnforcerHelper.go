@@ -6,6 +6,7 @@ import (
 
 	"github.com/aquasecurity/aqua-operator/apis/aquasecurity/v1alpha1"
 	operatorv1alpha1 "github.com/aquasecurity/aqua-operator/apis/operator/v1alpha1"
+	"github.com/aquasecurity/aqua-operator/pkg/consts"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/extra"
 	rbac2 "github.com/aquasecurity/aqua-operator/pkg/utils/k8s/rbac"
 
@@ -100,7 +101,7 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerClusterRole(name string, na
 				"configmaps",
 			},
 			Verbs: []string{
-				"get", "list", "watch",
+				"get", "list", "watch", "update", "create",
 			},
 		},
 		{
@@ -300,7 +301,7 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerSCC(cr *operatorv1alpha1.Aq
 			"apiVersion": "security.openshift.io/v1",
 			"kind":       "SecurityContextConstraints",
 			"metadata": map[string]interface{}{
-				"name": "aqua-kube-enforcer-scc",
+				"name": consts.AquaKubeEnforcerSCCName,
 				"annotations": map[string]interface{}{
 					"kubernetes.io/description":        "aqua scc provides all features of the restricted SCC but allows users to run with any non-root UID and access hostPath. The user must specify the UID or it must be specified on the by the manifest of the container runtime.",
 					"release.openshift.io/create-only": "true",
@@ -457,17 +458,6 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerRole(cr, namespace, name, a
 			},
 			Verbs: []string{
 				"create", "delete",
-			},
-		},
-		{
-			APIGroups: []string{
-				"*",
-			},
-			Resources: []string{
-				"configmaps",
-			},
-			Verbs: []string{
-				"create", "update",
 			},
 		},
 	}
@@ -714,9 +704,6 @@ func (enf *AquaKubeEnforcerHelper) CreateKEConfigMap(cr, namespace, name, app, g
 		"AQUA_LOGICAL_NAME":              "",
 		"SCALOCK_LOG_LEVEL":              "INFO",
 		"AQUA_HEALTH_MONITOR_PORT":       "8080",
-		"AQUA_KB_ME_REGISTRY_NAME":       "aqua-kube-enforcer-registry-secret",
-		"AQUA_ME_IMAGE_NAME":             "aquadev.azurecr.io/microenforcer:2022.4",
-		"AQUA_KB_IMAGE_NAME":             "registry.aquasec.com/kube-bench:v0.11.2",
 		"AQUA_KB_SCAN_TAINTED_NODES":     "true",
 		"AQUA_NODE_LABELS_TO_SKIP_KB":    "",
 		"AQUA_KAP_ADD_ALL_CONTROL":       "true",
@@ -1211,7 +1198,7 @@ func (ebf *AquaKubeEnforcerHelper) newTrivy(cr *operatorv1alpha1.AquaKubeEnforce
 			CisKubernetesBenchmarkEnabled: cr.Spec.DeployTrivy.CisKubernetesBenchmarkEnabled,
 			VulnerabilityScannerEnabled:   cr.Spec.DeployTrivy.VulnerabilityScannerEnabled,
 			BatchDeleteLimit:              cr.Spec.DeployTrivy.BatchDeleteLimit,
-			BatchDeleteDelay:              cr.Spec.DeployTrivy.BatchDeleteLimit,
+			BatchDeleteDelay:              cr.Spec.DeployTrivy.BatchDeleteDelay,
 		},
 	}
 	return aquatrivy

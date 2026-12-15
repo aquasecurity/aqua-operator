@@ -21,6 +21,7 @@ import (
 	"fmt"
 	operatorv1alpha1 "github.com/aquasecurity/aqua-operator/apis/operator/v1alpha1"
 	common2 "github.com/aquasecurity/aqua-operator/controllers/common"
+	"github.com/aquasecurity/aqua-operator/pkg/consts"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/extra"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/k8s"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
@@ -52,9 +53,9 @@ type AquaTrivyReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-//+kubebuilder:rbac:groups=aquasecurity.aquasec.com,resources=aquatrivies,verbs=get;list;watch;create;update;patch;delete
-//+kubebuilder:rbac:groups=aquasecurity.aquasec.com,resources=aquatrivies/status,verbs=get;update;patch
-//+kubebuilder:rbac:groups=aquasecurity.aquasec.com,resources=aquatrivies/finalizers,verbs=update
+//+kubebuilder:rbac:groups=aquasecurity.github.io,resources=aquatrivies,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=aquasecurity.github.io,resources=aquatrivies/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups=aquasecurity.github.io,resources=aquatrivies/finalizers,verbs=update
 //+kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
@@ -77,6 +78,29 @@ func (r *AquaTrivyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		return reconcile.Result{}, err
 	}
+
+	// The trivy ClusterRole and ClusterRoleBinding are cluster-scoped, so the garbage collector doesn't
+	// delete them with the namespaced AquaTrivy; the finalizer does
+	if instance.GetDeletionTimestamp() != nil {
+		if controllerutil.ContainsFinalizer(instance, consts.AquaTrivyFinalizer) {
+			if err := r.removeTrivyClusterObjects(instance); err != nil {
+				return ctrl.Result{}, err
+			}
+			controllerutil.RemoveFinalizer(instance, consts.AquaTrivyFinalizer)
+			if err := r.Update(ctx, instance); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if !controllerutil.ContainsFinalizer(instance, consts.AquaTrivyFinalizer) {
+		controllerutil.AddFinalizer(instance, consts.AquaTrivyFinalizer)
+		if err := r.Update(ctx, instance); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	instance = r.updateTrivyObject(instance)
 	r.Client.Update(context.Background(), instance)
 
@@ -119,9 +143,6 @@ func (r *AquaTrivyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// ConfigMaps and Secrets as defined by Trivy charts
 	if _, err = r.addTrivyOperatorConfigMap(instance); err != nil {
-		return reconcile.Result{}, err
-	}
-	if _, err = r.addTrivyOperatorSettingsConfigMap(instance); err != nil {
 		return reconcile.Result{}, err
 	}
 	if _, err = r.addTrivyPoliciesConfigMap(instance); err != nil {
@@ -178,6 +199,7 @@ func (r *AquaTrivyReconciler) addTrivyDeployment(cr *aquasecurityv1alpha1.AquaTr
 	reqLogger := log.WithValues("Trivy deployment phase", "Create Deployment")
 	reqLogger.Info("Start creating deployment")
 	reqLogger.Info("Aqua Trivy", "cr.Spec.Infrastructure.Version", cr.Spec.Infrastructure.Version)
+	// trivy-operator tags are not Aqua versions; like starboard-operator, never replace them with the Aqua version
 	pullPolicy, registry, repository, tag := extra.GetImageData("trivy-operator", cr.Spec.Infrastructure.Version, cr.Spec.TrivyService.ImageData, true)
 
 	trivyHelper := newAquaTrivyHelper(cr)
@@ -206,7 +228,8 @@ func (r *AquaTrivyReconciler) addTrivyDeployment(cr *aquasecurityv1alpha1.AquaTr
 
 		err = r.Client.Create(context.TODO(), deployment)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua Trivy: Failed to create Deployment", "Deployment.Namespace", deployment.Namespace, "Deployment.Name", deployment.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -230,7 +253,7 @@ func (r *AquaTrivyReconciler) addTrivyDeployment(cr *aquasecurityv1alpha1.AquaTr
 		}
 
 		podList := &corev1.PodList{}
-		labelSelector := labels.SelectorFromSet(found.Labels)
+		labelSelector := labels.SelectorFromSet(found.Spec.Selector.MatchLabels)
 		listOps := &client.ListOptions{
 			Namespace:     deployment.Namespace,
 			LabelSelector: labelSelector,
@@ -302,7 +325,8 @@ func (r *AquaTrivyReconciler) addTrivyClusterRole(cr *aquasecurityv1alpha1.AquaT
 		reqLogger.Info("Aqua Trivy: Creating a New ClusterRole", "ClusterRole.Namespace", crole.Namespace, "ClusterRole.Name", crole.Name)
 		err = r.Client.Create(context.TODO(), crole)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua Trivy: Failed to create ClusterRole", "ClusterRole.Name", crole.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -383,15 +407,45 @@ func (r *AquaTrivyReconciler) addTrivyClusterRoleBinding(cr *aquasecurityv1alpha
 		reqLogger.Info("Aqua Trivy: Creating a New ClusterRoleBinding", "ClusterRoleBinding.Namespace", crb.Namespace, "ClusterRoleBinding.Name", crb.Name)
 		err = r.Client.Create(context.TODO(), crb)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua Trivy: Failed to create ClusterRoleBinding", "ClusterRoleBinding.Name", crb.Name)
+			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	} else if err != nil {
 		return reconcile.Result{}, err
 	}
 
+	// The binding keeps its name across namespaces and service accounts; point it at the current one
+	if !equality.Semantic.DeepEqual(found.Subjects, crb.Subjects) {
+		found.Subjects = crb.Subjects
+		reqLogger.Info("Aqua Trivy: Updating ClusterRoleBinding subjects", "ClusterRoleBinding.Name", found.Name)
+		if err := r.Client.Update(context.TODO(), found); err != nil {
+			reqLogger.Error(err, "Aqua Trivy: Failed to update ClusterRoleBinding", "ClusterRoleBinding.Name", found.Name)
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{Requeue: true}, nil
+	}
+
 	reqLogger.Info("Skip reconcile: Aqua ClusterRoleBinding Exists", "ClusterRoleBinding.Namespace", found.Namespace, "ClusterRole.Name", found.Name)
 	return reconcile.Result{Requeue: true}, nil
+}
+
+// removeTrivyClusterObjects deletes the trivy ClusterRoleBinding and ClusterRole; one that is already gone counts as removed
+func (r *AquaTrivyReconciler) removeTrivyClusterObjects(cr *aquasecurityv1alpha1.AquaTrivy) error {
+	// Delete needs only the names, so the service account is left empty; infra may not be set yet
+	trivyHelper := newAquaTrivyHelper(cr)
+	objects := []client.Object{
+		trivyHelper.CreateClusterRoleBinding(cr.Name, cr.Namespace, "trivy-operator", "ke-crb", "", "trivy-operator"),
+		trivyHelper.CreateTrivyClusterRole(cr.Name, cr.Namespace),
+	}
+	for _, obj := range objects {
+		if err := r.Client.Delete(context.TODO(), obj); client.IgnoreNotFound(err) != nil {
+			log.Error(err, "Aqua Trivy: Failed to remove cluster object", "Name", obj.GetName())
+			return err
+		}
+		log.Info("Aqua Trivy: Removed cluster object", "Name", obj.GetName())
+	}
+	return nil
 }
 
 func (r *AquaTrivyReconciler) addTrivyConfigMap(cr *aquasecurityv1alpha1.AquaTrivy) (reconcile.Result, error) {
@@ -422,7 +476,7 @@ func (r *AquaTrivyReconciler) addTrivyConfigMap(cr *aquasecurityv1alpha1.AquaTri
 		err = r.Client.Create(context.TODO(), configMap)
 		if err != nil {
 			reqLogger.Error(err, fmt.Sprintf("Failed to create configmap name: %s", configMap.Name))
-			return reconcile.Result{Requeue: true}, nil
+			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	} else if err != nil {
@@ -553,32 +607,6 @@ func (r *AquaTrivyReconciler) addTrivyLeaderElectionRoleBinding(cr *aquasecurity
 func (r *AquaTrivyReconciler) addTrivyOperatorConfigMap(cr *aquasecurityv1alpha1.AquaTrivy) (reconcile.Result, error) {
 	trivyHelper := newAquaTrivyHelper(cr)
 	cm := trivyHelper.CreateTrivyOperatorConfigMap(cr.Namespace)
-	if err := controllerutil.SetControllerReference(cr, cm, r.Scheme); err != nil {
-		return reconcile.Result{}, err
-	}
-	found := &corev1.ConfigMap{}
-	if err := r.Client.Get(context.TODO(), types.NamespacedName{Name: cm.Name, Namespace: cm.Namespace}, found); err != nil {
-		if errors.IsNotFound(err) {
-			if err := r.Client.Create(context.TODO(), cm); err != nil {
-				return reconcile.Result{}, err
-			}
-			return reconcile.Result{}, nil
-		}
-		return reconcile.Result{}, err
-	}
-	if !equality.Semantic.DeepEqual(found.Data, cm.Data) {
-		found.Data = cm.Data
-		if err := r.Client.Update(context.TODO(), found); err != nil {
-			return reconcile.Result{}, err
-		}
-		return reconcile.Result{Requeue: true}, nil
-	}
-	return reconcile.Result{}, nil
-}
-
-func (r *AquaTrivyReconciler) addTrivyOperatorSettingsConfigMap(cr *aquasecurityv1alpha1.AquaTrivy) (reconcile.Result, error) {
-	trivyHelper := newAquaTrivyHelper(cr)
-	cm := trivyHelper.CreateTrivyOperatorSettingsConfigMap(cr.Namespace)
 	if err := controllerutil.SetControllerReference(cr, cm, r.Scheme); err != nil {
 		return reconcile.Result{}, err
 	}

@@ -6,14 +6,16 @@ metadata:
 spec:
   infra:
     serviceAccount: trivy-operator
-    version: "0.28.0"
+    version: "0.37.0"
+    requirements: false
   config:
-    imagePullSecret: trivy-registry
+    imagePullSecret: aqua-registry
   image:
     registry: docker.io/aquasec
     repository: trivy-operator
-    tag: "0.28.0"
+    tag: "0.37.0"
     pullPolicy: IfNotPresent
   deploy:
     replicas: 1
+  operator_cluster_compliance_enabled: "false"
 

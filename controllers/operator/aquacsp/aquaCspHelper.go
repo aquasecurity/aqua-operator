@@ -224,7 +224,7 @@ func (csp *AquaCspHelper) newAquaKubeEnforcer(cr *v1alpha1.AquaCsp) *v1alpha1.Aq
 			ServiceAccount: consts.TrivyServiceAccount,
 		},
 		Config: v1alpha1.AquaStarboardConfig{
-			ImagePullSecret: "trivy-registry",
+			ImagePullSecret: "aqua-registry",
 		},
 		TrivyService: &v1alpha1.AquaService{
 			Replicas: 1,

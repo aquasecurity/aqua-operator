@@ -3,9 +3,11 @@ package aquatrivy
 import (
 	"fmt"
 	aquasecurityv1alpha1 "github.com/aquasecurity/aqua-operator/apis/aquasecurity/v1alpha1"
+	"github.com/aquasecurity/aqua-operator/pkg/consts"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/extra"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/k8s/rbac"
 	"os"
+	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +45,8 @@ func (enf *AquaTrivyHelper) CreateTrivyClusterRole(name string, namespace string
 			Resources: []string{
 				"configmaps",
 				"limitranges",
+				"persistentvolumeclaims",
+				"persistentvolumes",
 				"pods",
 				"replicationcontrollers",
 				"resourcequotas",
@@ -175,7 +179,7 @@ func (enf *AquaTrivyHelper) CreateTrivyServiceAccount(cr, namespace, app, name s
 		"app.kubernetes.io/instance":   "trivy-operator",
 		"app.kubernetes.io/managed-by": "aqua-operator",
 		"app.kubernetes.io/name":       "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 	}
 	annotations := map[string]string{
 		"description": "Service account for aqua trivy",
@@ -265,7 +269,7 @@ func (enf *AquaTrivyHelper) CreateTrivyOperatorConfigMap(namespace string) *core
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &corev1.ConfigMap{
@@ -288,74 +292,11 @@ func (enf *AquaTrivyHelper) CreateTrivyOperatorConfigMap(namespace string) *core
 	}
 }
 
-func (enf *AquaTrivyHelper) CreateTrivyOperatorSettingsConfigMap(namespace string) *corev1.ConfigMap {
-	labels := map[string]string{
-		"app.kubernetes.io/name":       "trivy-operator",
-		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
-		"app.kubernetes.io/managed-by": "trivy-operator",
-	}
-	return &corev1.ConfigMap{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "v1",
-			Kind:       "ConfigMap",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "trivy-operator-config",
-			Namespace: namespace,
-			Labels:    labels,
-		},
-		Data: map[string]string{
-			"OPERATOR_LOG_DEV_MODE":                                      "false",
-			"OPERATOR_SCAN_JOB_TTL":                                      "",
-			"OPERATOR_SCAN_JOB_TIMEOUT":                                  "5m",
-			"OPERATOR_CONCURRENT_SCAN_JOBS_LIMIT":                        "10",
-			"OPERATOR_CONCURRENT_NODE_COLLECTOR_LIMIT":                   "1",
-			"OPERATOR_SCAN_JOB_RETRY_AFTER":                              "30s",
-			"OPERATOR_BATCH_DELETE_LIMIT":                                "10",
-			"OPERATOR_BATCH_DELETE_DELAY":                                "10s",
-			"OPERATOR_METRICS_BIND_ADDRESS":                              ":8080",
-			"OPERATOR_METRICS_FINDINGS_ENABLED":                          "true",
-			"OPERATOR_METRICS_VULN_ID_ENABLED":                           "false",
-			"OPERATOR_HEALTH_PROBE_BIND_ADDRESS":                         ":9090",
-			"OPERATOR_PPROF_BIND_ADDRESS":                                "",
-			"OPERATOR_VULNERABILITY_SCANNER_ENABLED":                     "false",
-			"OPERATOR_SBOM_GENERATION_ENABLED":                           "false",
-			"OPERATOR_CLUSTER_SBOM_CACHE_ENABLED":                        "false",
-			"OPERATOR_VULNERABILITY_SCANNER_SCAN_ONLY_CURRENT_REVISIONS": "true",
-			"OPERATOR_SCANNER_REPORT_TTL":                                "",
-			"OPERATOR_CACHE_REPORT_TTL":                                  "120h",
-			"CONTROLLER_CACHE_SYNC_TIMEOUT":                              "5m",
-			"OPERATOR_CONFIG_AUDIT_SCANNER_ENABLED":                      "true",
-			"OPERATOR_RBAC_ASSESSMENT_SCANNER_ENABLED":                   "true",
-			"OPERATOR_INFRA_ASSESSMENT_SCANNER_ENABLED":                  "false",
-			"OPERATOR_CONFIG_AUDIT_SCANNER_SCAN_ONLY_CURRENT_REVISIONS":  "true",
-			"OPERATOR_EXPOSED_SECRET_SCANNER_ENABLED":                    "false",
-			"OPERATOR_METRICS_EXPOSED_SECRET_INFO_ENABLED":               "false",
-			"OPERATOR_METRICS_CONFIG_AUDIT_INFO_ENABLED":                 "false",
-			"OPERATOR_METRICS_RBAC_ASSESSMENT_INFO_ENABLED":              "false",
-			"OPERATOR_METRICS_INFRA_ASSESSMENT_INFO_ENABLED":             "false",
-			"OPERATOR_METRICS_IMAGE_INFO_ENABLED":                        "false",
-			"OPERATOR_METRICS_CLUSTER_COMPLIANCE_INFO_ENABLED":           "false",
-			"OPERATOR_WEBHOOK_BROADCAST_URL":                             "",
-			"OPERATOR_WEBHOOK_BROADCAST_TIMEOUT":                         "30s",
-			"OPERATOR_WEBHOOK_BROADCAST_CUSTOM_HEADERS":                  "",
-			"OPERATOR_SEND_DELETED_REPORTS":                              "false",
-			"OPERATOR_PRIVATE_REGISTRY_SCAN_SECRETS_NAMES":               "{}",
-			"OPERATOR_ACCESS_GLOBAL_SECRETS_SERVICE_ACCOUNTS":            "true",
-			"OPERATOR_BUILT_IN_TRIVY_SERVER":                             "false",
-			"TRIVY_SERVER_HEALTH_CHECK_CACHE_EXPIRATION":                 "10h",
-			"OPERATOR_MERGE_RBAC_FINDING_WITH_CONFIG_AUDIT":              "false",
-			"OPERATOR_CLUSTER_COMPLIANCE_ENABLED":                        "false",
-		},
-	}
-}
-
 func (enf *AquaTrivyHelper) CreateTrivyPoliciesConfigMap(namespace string) *corev1.ConfigMap {
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &corev1.ConfigMap{
@@ -376,7 +317,7 @@ func (enf *AquaTrivyHelper) CreateTrivyConfigConfigMap(namespace string) *corev1
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &corev1.ConfigMap{
@@ -391,7 +332,7 @@ func (enf *AquaTrivyHelper) CreateTrivyConfigConfigMap(namespace string) *corev1
 		},
 		Data: map[string]string{
 			"trivy.repository":                          "ghcr.io/aquasecurity/trivy",
-			"trivy.tag":                                 "0.64.1",
+			"trivy.tag":                                 "0.77.0",
 			"trivy.severity":                            "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL",
 			"trivy.slow":                                "true",
 			"trivy.dbRepository":                        "ghcr.io/aquasecurity/trivy-db",
@@ -414,7 +355,7 @@ func (enf *AquaTrivyHelper) CreateTrivySecret(namespace, name string) *corev1.Se
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &corev1.Secret{
@@ -447,7 +388,7 @@ func (enf *AquaTrivyHelper) CreateTrivyService(namespace string) *corev1.Service
 			Labels: map[string]string{
 				"app.kubernetes.io/name":       "trivy-operator",
 				"app.kubernetes.io/instance":   "trivy-operator",
-				"app.kubernetes.io/version":    "0.29.0-ubi9",
+				"app.kubernetes.io/version":    consts.TrivyVersion,
 				"app.kubernetes.io/managed-by": "trivy-operator",
 			},
 		},
@@ -472,7 +413,7 @@ func (enf *AquaTrivyHelper) CreateTrivyRole(namespace string) *rbacv1.Role {
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &rbacv1.Role{
@@ -504,7 +445,7 @@ func (enf *AquaTrivyHelper) CreateTrivyRoleBinding(namespace string) *rbacv1.Rol
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &rbacv1.RoleBinding{
@@ -536,7 +477,7 @@ func (enf *AquaTrivyHelper) CreateTrivyLeaderElectionRole(namespace string) *rba
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &rbacv1.Role{
@@ -568,7 +509,7 @@ func (enf *AquaTrivyHelper) CreateTrivyLeaderElectionRoleBinding(namespace strin
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "trivy-operator",
 	}
 	return &rbacv1.RoleBinding{
@@ -607,7 +548,7 @@ func (enf *AquaTrivyHelper) CreateTrivyDeployment(cr *aquasecurityv1alpha1.AquaT
 		"aquasecoperator_cr":           cr.Name,
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
+		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "aqua-operator",
 	}
 	annotations := map[string]string{
@@ -621,12 +562,19 @@ func (enf *AquaTrivyHelper) CreateTrivyDeployment(cr *aquasecurityv1alpha1.AquaT
 	allowPrivilegeEscalation := false
 
 	envVars := enf.getTrivyEnvVars(cr)
+	// The selector can't change after the Deployment is created, so it leaves out the version label;
+	// otherwise the update fails after a trivy-operator version bump. Same as the trivy-operator chart.
 	selectors := map[string]string{
 		"app":                          "trivy-operator",
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    "0.29.0-ubi9",
 		"app.kubernetes.io/managed-by": "aqua-operator",
+	}
+	podLabels := map[string]string{
+		"app.kubernetes.io/version": consts.TrivyVersion,
+	}
+	for k, v := range selectors {
+		podLabels[k] = v
 	}
 
 	ports := []corev1.ContainerPort{
@@ -661,7 +609,7 @@ func (enf *AquaTrivyHelper) CreateTrivyDeployment(cr *aquasecurityv1alpha1.AquaT
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: selectors,
+					Labels: podLabels,
 					Annotations: map[string]string{
 						"ConfigMapChecksum": cr.Spec.ConfigMapChecksum,
 					},
@@ -745,7 +693,9 @@ func (enf *AquaTrivyHelper) CreateTrivyDeployment(cr *aquasecurityv1alpha1.AquaT
 	}
 
 	if enf.Parameters.Trivy.Spec.Envs != nil {
-		deployment.Spec.Template.Spec.Containers[0].Env = append(deployment.Spec.Template.Spec.Containers[0].Env, enf.Parameters.Trivy.Spec.Envs...)
+		for _, env := range enf.Parameters.Trivy.Spec.Envs {
+			deployment.Spec.Template.Spec.Containers[0].Env = extra.AppendEnvVar(deployment.Spec.Template.Spec.Containers[0].Env, env)
+		}
 	}
 
 	return deployment
@@ -775,7 +725,7 @@ func (ebf *AquaTrivyHelper) getTrivyEnvVars(cr *aquasecurityv1alpha1.AquaTrivy) 
 		},
 		{
 			Name:  "OPERATOR_LOG_DEV_MODE",
-			Value: "false",
+			Value: strconv.FormatBool(cr.Spec.LogDevMode),
 		},
 		{
 			Name:  "OPERATOR_SCAN_JOB_TIMEOUT",
@@ -783,23 +733,23 @@ func (ebf *AquaTrivyHelper) getTrivyEnvVars(cr *aquasecurityv1alpha1.AquaTrivy) 
 		},
 		{
 			Name:  "OPERATOR_CONCURRENT_SCAN_JOBS_LIMIT",
-			Value: "10",
+			Value: stringOrDefault(cr.Spec.ConcurrentScanJobsLimit, "10"),
 		},
 		{
 			Name:  "OPERATOR_SCAN_JOB_RETRY_AFTER",
-			Value: "30s",
+			Value: stringOrDefault(cr.Spec.ScanJobRetryAfter, "30s"),
 		},
 		{
 			Name:  "OPERATOR_BATCH_DELETE_LIMIT",
-			Value: "10",
+			Value: stringOrDefault(cr.Spec.BatchDeleteLimit, "10"),
 		},
 		{
 			Name:  "OPERATOR_BATCH_DELETE_DELAY",
-			Value: "10s",
+			Value: stringOrDefault(cr.Spec.BatchDeleteDelay, "10s"),
 		},
 		{
 			Name:  "OPERATOR_METRICS_BIND_ADDRESS",
-			Value: ":8080",
+			Value: stringOrDefault(cr.Spec.MetricsBindAddress, ":8080"),
 		},
 		{
 			Name:  "OPERATOR_METRICS_FINDINGS_ENABLED",
@@ -811,11 +761,11 @@ func (ebf *AquaTrivyHelper) getTrivyEnvVars(cr *aquasecurityv1alpha1.AquaTrivy) 
 		},
 		{
 			Name:  "OPERATOR_HEALTH_PROBE_BIND_ADDRESS",
-			Value: ":9090",
+			Value: stringOrDefault(cr.Spec.HealthProbeBindAddress, ":9090"),
 		},
 		{
 			Name:  "OPERATOR_VULNERABILITY_SCANNER_ENABLED",
-			Value: "false",
+			Value: stringOrDefault(cr.Spec.VulnerabilityScannerEnabled, "false"),
 		},
 		{
 			Name:  "OPERATOR_VULNERABILITY_SCANNER_SCAN_ONLY_CURRENT_REVISIONS",
@@ -835,7 +785,7 @@ func (ebf *AquaTrivyHelper) getTrivyEnvVars(cr *aquasecurityv1alpha1.AquaTrivy) 
 		},
 		{
 			Name:  "OPERATOR_CLUSTER_COMPLIANCE_ENABLED",
-			Value: "false",
+			Value: stringOrDefault(cr.Spec.OperatorClusterComplianceEnabled, "false"),
 		},
 		{
 			Name:  "OPERATOR_RBAC_ASSESSMENT_SCANNER_ENABLED",
@@ -891,4 +841,11 @@ func (ebf *AquaTrivyHelper) getTrivyEnvVars(cr *aquasecurityv1alpha1.AquaTrivy) 
 		},
 	}
 	return result
+}
+
+func stringOrDefault(value, def string) string {
+	if value == "" {
+		return def
+	}
+	return value
 }
