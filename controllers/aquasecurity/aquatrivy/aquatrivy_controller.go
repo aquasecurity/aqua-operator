@@ -21,6 +21,7 @@ import (
 	"fmt"
 	operatorv1alpha1 "github.com/aquasecurity/aqua-operator/apis/operator/v1alpha1"
 	common2 "github.com/aquasecurity/aqua-operator/controllers/common"
+	"github.com/aquasecurity/aqua-operator/pkg/consts"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/extra"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/k8s"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
@@ -77,6 +78,29 @@ func (r *AquaTrivyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		return reconcile.Result{}, err
 	}
+
+	// The trivy ClusterRole and ClusterRoleBinding are cluster-scoped, so the garbage collector doesn't
+	// delete them with the namespaced AquaTrivy; the finalizer does
+	if instance.GetDeletionTimestamp() != nil {
+		if controllerutil.ContainsFinalizer(instance, consts.AquaTrivyFinalizer) {
+			if err := r.removeTrivyClusterObjects(instance); err != nil {
+				return ctrl.Result{}, err
+			}
+			controllerutil.RemoveFinalizer(instance, consts.AquaTrivyFinalizer)
+			if err := r.Update(ctx, instance); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if !controllerutil.ContainsFinalizer(instance, consts.AquaTrivyFinalizer) {
+		controllerutil.AddFinalizer(instance, consts.AquaTrivyFinalizer)
+		if err := r.Update(ctx, instance); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	instance = r.updateTrivyObject(instance)
 	r.Client.Update(context.Background(), instance)
 
@@ -391,8 +415,37 @@ func (r *AquaTrivyReconciler) addTrivyClusterRoleBinding(cr *aquasecurityv1alpha
 		return reconcile.Result{}, err
 	}
 
+	// The binding keeps its name across namespaces and service accounts; point it at the current one
+	if !equality.Semantic.DeepEqual(found.Subjects, crb.Subjects) {
+		found.Subjects = crb.Subjects
+		reqLogger.Info("Aqua Trivy: Updating ClusterRoleBinding subjects", "ClusterRoleBinding.Name", found.Name)
+		if err := r.Client.Update(context.TODO(), found); err != nil {
+			reqLogger.Error(err, "Aqua Trivy: Failed to update ClusterRoleBinding", "ClusterRoleBinding.Name", found.Name)
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{Requeue: true}, nil
+	}
+
 	reqLogger.Info("Skip reconcile: Aqua ClusterRoleBinding Exists", "ClusterRoleBinding.Namespace", found.Namespace, "ClusterRole.Name", found.Name)
 	return reconcile.Result{Requeue: true}, nil
+}
+
+// removeTrivyClusterObjects deletes the trivy ClusterRoleBinding and ClusterRole; one that is already gone counts as removed
+func (r *AquaTrivyReconciler) removeTrivyClusterObjects(cr *aquasecurityv1alpha1.AquaTrivy) error {
+	// Delete needs only the names, so the service account is left empty; infra may not be set yet
+	trivyHelper := newAquaTrivyHelper(cr)
+	objects := []client.Object{
+		trivyHelper.CreateClusterRoleBinding(cr.Name, cr.Namespace, "trivy-operator", "ke-crb", "", "trivy-operator"),
+		trivyHelper.CreateTrivyClusterRole(cr.Name, cr.Namespace),
+	}
+	for _, obj := range objects {
+		if err := r.Client.Delete(context.TODO(), obj); client.IgnoreNotFound(err) != nil {
+			log.Error(err, "Aqua Trivy: Failed to remove cluster object", "Name", obj.GetName())
+			return err
+		}
+		log.Info("Aqua Trivy: Removed cluster object", "Name", obj.GetName())
+	}
+	return nil
 }
 
 func (r *AquaTrivyReconciler) addTrivyConfigMap(cr *aquasecurityv1alpha1.AquaTrivy) (reconcile.Result, error) {
