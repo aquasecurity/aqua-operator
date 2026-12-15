@@ -262,6 +262,10 @@ func (csp *AquaCspHelper) newAquaKubeEnforcer(cr *v1alpha1.AquaCsp) *v1alpha1.Aq
 				PullPolicy: "Always",
 			},
 			DeployStarboard: &AquaStarboardDetails,
+			// The AquaCsp spec has no KubeEnforcer replicas, and this spec is applied over the CR on every reconcile
+			KubeEnforcerService: &v1alpha1.AquaService{
+				Replicas: 1,
+			},
 		},
 	}
 

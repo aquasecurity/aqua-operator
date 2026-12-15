@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -29,6 +30,7 @@ import (
 	"math/big"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aquasecurity/aqua-operator/apis/aquasecurity/v1alpha1"
@@ -46,9 +48,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -63,9 +68,16 @@ var log = logf.Log.WithName("controller_aquakubeenforcer")
 // AquaKubeEnforcerReconciler reconciles a AquaKubeEnforcer object
 type AquaKubeEnforcerReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
-	Certs  *KubeEnforcerCertificates
+	Scheme   *runtime.Scheme
+	Recorder record.EventRecorder
+
+	// failedGenerations holds, per CR UID, the generation that failed, so a Failed CR waits for a spec
+	// change instead of retrying the same error. Kept in memory: an operator restart retries once.
+	failedGenerations sync.Map
 }
+
+// certRenewBefore is how long before expiry the operator replaces the KubeEnforcer certificates
+const certRenewBefore = 30 * 24 * time.Hour
 
 type KubeEnforcerCertificates struct {
 	CAKey      []byte
@@ -102,10 +114,6 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	reqLogger := log.WithValues("Request.Namespace", req.Namespace, "Request.Name", req.Name)
 	reqLogger.Info("Reconciling AquaKubeEnforcer")
 
-	if r.Certs == nil {
-		reqLogger.Error(syserrors.New("Unable to create KubeEnforcer Certificates"), "Unable to create KubeEnforcer Certificates")
-		return reconcile.Result{}, nil
-	}
 	// Fetch the AquaKubeEnforcer instance
 	instance := &operatorv1alpha1.AquaKubeEnforcer{}
 	err := r.Client.Get(context.TODO(), req.NamespacedName, instance)
@@ -152,14 +160,41 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}
 
-	instance = r.updateKubeEnforcerObject(instance)
-	r.Client.Update(context.Background(), instance)
+	if reflect.DeepEqual(operatorv1alpha1.AquaDeploymentStateFailed, instance.Status.State) {
+		if generation, ok := r.failedGenerations.Load(instance.UID); ok && generation.(int64) == instance.Generation {
+			reqLogger.Info("Skip reconcile: AquaKubeEnforcer is Failed, waiting for a change to it", "Message", instance.Status.Message)
+			return ctrl.Result{}, nil
+		}
+	}
+	r.failedGenerations.Delete(instance.UID)
 
-	currentStatus := instance.Status.State
-	if !reflect.DeepEqual(operatorv1alpha1.AquaDeploymentStateRunning, currentStatus) &&
-		!reflect.DeepEqual(operatorv1alpha1.AquaEnforcerUpdatePendingApproval, currentStatus) &&
-		!reflect.DeepEqual(operatorv1alpha1.AquaEnforcerUpdateInProgress, currentStatus) {
+	err = r.defaultReplicas(instance)
+	if err != nil {
+		return r.failOrRetry(instance, err)
+	}
+
+	err = validateSpec(instance)
+	if err != nil {
+		return r.failOrRetry(instance, err)
+	}
+
+	mtls := instance.Spec.Mtls
+	instance = r.updateKubeEnforcerObject(instance)
+	if instance.Spec.Mtls != mtls {
+		err = r.Client.Update(context.Background(), instance)
+		if err != nil {
+			return r.failOrRetry(instance, err)
+		}
+	}
+
+	previousStatus := instance.Status
+	if !reflect.DeepEqual(operatorv1alpha1.AquaDeploymentStateRunning, previousStatus.State) &&
+		!reflect.DeepEqual(operatorv1alpha1.AquaEnforcerUpdatePendingApproval, previousStatus.State) &&
+		!reflect.DeepEqual(operatorv1alpha1.AquaEnforcerUpdateInProgress, previousStatus.State) {
 		instance.Status.State = operatorv1alpha1.AquaDeploymentStatePending
+	}
+	instance.Status.Message = ""
+	if !reflect.DeepEqual(previousStatus, instance.Status) {
 		_ = r.Client.Status().Update(context.Background(), instance)
 	}
 
@@ -170,20 +205,20 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if instance.Spec.RegistryData != nil {
 		_, err = r.CreateImagePullSecret(instance)
 		if err != nil {
-			return reconcile.Result{}, err
+			return r.failOrRetry(instance, err)
 		}
 	}
 
-	instance.Spec.Infrastructure = common.UpdateAquaInfrastructure(instance.Spec.Infrastructure, consts.AquaKubeEnforcerClusterRoleBidingName, instance.Namespace)
+	instance.Spec.Infrastructure = common.UpdateAquaInfrastructure(instance.Spec.Infrastructure, consts.AquaKubeEnforcerName, instance.Namespace)
 
 	_, err = r.addKubeEnforcerClusterRole(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	_, err = r.createAquaServiceAccount(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	if strings.ToLower(instance.Spec.Infrastructure.Platform) == consts.OpenShiftPlatform &&
@@ -191,7 +226,7 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		!rbac.CheckIfClusterRoleBindingExists(r.Client, consts.AquaKubeEnforcerSAClusterReaderRoleBind) {
 		_, err = r.CreateClusterReaderRoleBinding(instance)
 		if err != nil {
-			return reconcile.Result{}, err
+			return r.failOrRetry(instance, err)
 		}
 	}
 
@@ -199,56 +234,59 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	_, err = r.addKEClusterRoleBinding(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	_, err = r.addKubeEnforcerRole(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	_, err = r.addKERoleBinding(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
-	_, err = r.addKEValidatingWebhook(instance)
+	certs, err := r.addKESecretSSL(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
-	_, err = r.addKEMutatingWebhook(instance)
+	_, err = r.addKEValidatingWebhook(instance, certs.CACert)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
+	}
+
+	_, err = r.addKEMutatingWebhook(instance, certs.CACert)
+	if err != nil {
+		return r.failOrRetry(instance, err)
 	}
 
 	_, err = r.addKEConfigMap(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	_, err = r.addKESecretToken(instance)
 	if err != nil {
-		return reconcile.Result{}, err
-	}
-
-	_, err = r.addKESecretSSL(instance)
-	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	_, err = r.addKEService(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	_, err = r.addKEDeployment(instance)
 	if err != nil {
-		return reconcile.Result{}, err
+		return r.failOrRetry(instance, err)
 	}
 
 	if instance.Spec.DeployStarboard != nil {
-		r.installAquaStarboard(instance)
+		_, err = r.installAquaStarboard(instance)
+		if err != nil {
+			return r.failOrRetry(instance, err)
+		}
 	}
 
 	return ctrl.Result{}, nil
@@ -256,6 +294,7 @@ func (r *AquaKubeEnforcerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *AquaKubeEnforcerReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	clusterObjectToCRs := handler.EnqueueRequestsFromMapFunc(r.requestsForClusterObject)
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("aquakubeenforcer-controller").
 		WithOptions(controller.Options{Reconciler: r}).
@@ -265,13 +304,36 @@ func (r *AquaKubeEnforcerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&rbacv1.RoleBinding{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
-		Owns(&rbacv1.ClusterRole{}).
-		Owns(&rbacv1.ClusterRoleBinding{}).
-		Owns(&admissionv1.ValidatingWebhookConfiguration{}).
-		Owns(&admissionv1.MutatingWebhookConfiguration{}).
+		Watches(&source.Kind{Type: &rbacv1.ClusterRole{}}, clusterObjectToCRs).
+		Watches(&source.Kind{Type: &rbacv1.ClusterRoleBinding{}}, clusterObjectToCRs).
+		Watches(&source.Kind{Type: &admissionv1.ValidatingWebhookConfiguration{}}, clusterObjectToCRs).
+		Watches(&source.Kind{Type: &admissionv1.MutatingWebhookConfiguration{}}, clusterObjectToCRs).
 		Owns(&corev1.ConfigMap{}).
 		For(&operatorv1alpha1.AquaKubeEnforcer{}).
 		Complete(r)
+}
+
+// requestsForClusterObject queues the AquaKubeEnforcer CRs when one of the cluster-scoped KubeEnforcer objects
+// changes, so drift is repaired. Owns() can't do it: it queues the owner in the object's own namespace, and
+// cluster-scoped objects have none. The names are fixed cluster-wide, so there is one KubeEnforcer per cluster.
+func (r *AquaKubeEnforcerReconciler) requestsForClusterObject(obj client.Object) []reconcile.Request {
+	switch obj.GetName() {
+	case consts.AquaKubeEnforcerName, consts.AquaKubeEnforcerSAClusterReaderRoleBind,
+		consts.AquaKubeEnforcerValidatingWebhookConfigurationName, consts.AquaKubeEnforcerMutatingWebhookConfigurationName:
+	default:
+		return nil
+	}
+
+	crs := &operatorv1alpha1.AquaKubeEnforcerList{}
+	if err := r.Client.List(context.TODO(), crs); err != nil {
+		log.Error(err, "Aqua KubeEnforcer: Failed to list AquaKubeEnforcers", "Object.Name", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(crs.Items))
+	for _, cr := range crs.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}})
+	}
+	return requests
 }
 
 /*	----------------------------------------------------------------------------------------------------------------
@@ -279,18 +341,11 @@ func (r *AquaKubeEnforcerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	----------------------------------------------------------------------------------------------------------------
 */
 
-func GetKECerts() *KubeEnforcerCertificates {
-	certs, err := createKECerts()
-	if err != nil {
-		return nil
-	}
-
-	return certs
-}
-
-func createKECerts() (*KubeEnforcerCertificates, error) {
+// createKECerts generates a CA and a server certificate for the KubeEnforcer service in namespace
+func createKECerts(namespace string) (*KubeEnforcerCertificates, error) {
 	certs := &KubeEnforcerCertificates{}
-	// set up our CA certificate
+	// set up our CA certificate; without basic constraints it is not a CA, and the server certificate
+	// doesn't verify against it
 	ca := &x509.Certificate{
 		SerialNumber:          big.NewInt(2020),
 		NotBefore:             time.Now(),
@@ -298,7 +353,7 @@ func createKECerts() (*KubeEnforcerCertificates, error) {
 		IsCA:                  true,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		BasicConstraintsValid: false,
+		BasicConstraintsValid: true,
 		Subject: pkix.Name{
 			CommonName: "admission_ca",
 		},
@@ -337,8 +392,6 @@ func createKECerts() (*KubeEnforcerCertificates, error) {
 	if err != nil {
 		return certs, err
 	}
-
-	namespace := extra.GetCurrentNameSpace()
 
 	// set up our server certificate
 	cert := &x509.Certificate{
@@ -387,11 +440,43 @@ func createKECerts() (*KubeEnforcerCertificates, error) {
 
 	certs = &KubeEnforcerCertificates{
 		CAKey:      caPrivKeyPEM.Bytes(),
-		CACert:     certPEM.Bytes(),
+		CACert:     caPEM.Bytes(),
 		ServerKey:  certPrivKeyPEM.Bytes(),
 		ServerCert: certPEM.Bytes(),
 	}
 	return certs, nil
+}
+
+// checkKECerts returns why certs can't serve the KubeEnforcer service in namespace, or "" if they can
+func checkKECerts(certs *KubeEnforcerCertificates, namespace string) string {
+	if len(certs.CACert) == 0 {
+		return "no CA certificate"
+	}
+	if _, err := tls.X509KeyPair(certs.ServerCert, certs.ServerKey); err != nil {
+		return fmt.Sprintf("server certificate and key don't match: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certs.CACert) {
+		return "CA certificate can't be parsed"
+	}
+	block, _ := pem.Decode(certs.ServerCert)
+	if block == nil {
+		return "server certificate can't be parsed"
+	}
+	serverCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Sprintf("server certificate can't be parsed: %v", err)
+	}
+	_, err = serverCert.Verify(x509.VerifyOptions{
+		DNSName:     fmt.Sprintf("%s.%s.svc", consts.AquaKubeEnforcerName, namespace),
+		Roots:       roots,
+		CurrentTime: time.Now().Add(certRenewBefore),
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	if err != nil {
+		return fmt.Sprintf("server certificate doesn't verify against the CA for the next %s: %v", certRenewBefore, err)
+	}
+	return ""
 }
 
 /*
@@ -437,8 +522,7 @@ func (r *AquaKubeEnforcerReconciler) addKEDeployment(cr *operatorv1alpha1.AquaKu
 
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	deployment := enforcerHelper.CreateKEDeployment(cr,
-		consts.AquaKubeEnforcerClusterRoleBidingName,
-		"ke-deployment",
+		consts.AquaKubeEnforcerName,
 		registry,
 		tag,
 		pullPolicy,
@@ -461,7 +545,8 @@ func (r *AquaKubeEnforcerReconciler) addKEDeployment(cr *operatorv1alpha1.AquaKu
 
 		err = r.Client.Create(context.TODO(), deployment)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create Deployment", "Namespace", deployment.Namespace, "Name", deployment.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -532,7 +617,8 @@ func (r *AquaKubeEnforcerReconciler) addKubeEnforcerClusterRole(cr *operatorv1al
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New ClusterRole", "ClusterRole.Namespace", crole.Namespace, "ClusterRole.Name", crole.Name)
 		err = r.Client.Create(context.TODO(), crole)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create ClusterRole", "Namespace", crole.Namespace, "Name", crole.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -572,10 +658,9 @@ func (r *AquaKubeEnforcerReconciler) addKEClusterRoleBinding(cr *operatorv1alpha
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	crb := enforcerHelper.CreateClusterRoleBinding(cr.Name,
 		cr.Namespace,
-		consts.AquaKubeEnforcerClusterRoleBidingName,
-		"ke-crb",
+		consts.AquaKubeEnforcerName,
 		cr.Spec.Infrastructure.ServiceAccount,
-		consts.AquaKubeEnforcerClusterRoleBidingName)
+		consts.AquaKubeEnforcerName)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
 	if err := controllerutil.SetControllerReference(cr, crb, r.Scheme); err != nil {
@@ -589,7 +674,8 @@ func (r *AquaKubeEnforcerReconciler) addKEClusterRoleBinding(cr *operatorv1alpha
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New ClusterRoleBinding", "ClusterRoleBinding.Namespace", crb.Namespace, "ClusterRoleBinding.Name", crb.Name)
 		err = r.Client.Create(context.TODO(), crb)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create ClusterRoleBinding", "Namespace", crb.Namespace, "Name", crb.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -610,7 +696,7 @@ func (r *AquaKubeEnforcerReconciler) CreateClusterReaderRoleBinding(cr *operator
 		cr.Name,
 		cr.Namespace,
 		consts.AquaKubeEnforcerSAClusterReaderRoleBind,
-		fmt.Sprintf("%s-kube-enforcer-cluster-reader", cr.Name),
+		consts.AquaKubeEnforcerName,
 		"Deploy Aqua KubeEnforcer Cluster Reader Role Binding",
 		"aqua-kube-enforcer-sa",
 		consts.ClusterReaderRole)
@@ -624,10 +710,11 @@ func (r *AquaKubeEnforcerReconciler) CreateClusterReaderRoleBinding(cr *operator
 	found := &rbacv1.ClusterRoleBinding{}
 	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: crb.Name}, found)
 	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: Creating a New KubeEnfocer ClusterReaderRoleBinding", "ClusterReaderRoleBinding.Namespace", crb.Namespace, "ClusterReaderRoleBinding.Name", crb.Name)
+		reqLogger.Info("Aqua KubeEnforcer: Creating a New KubeEnforcer ClusterReaderRoleBinding", "ClusterReaderRoleBinding.Namespace", crb.Namespace, "ClusterReaderRoleBinding.Name", crb.Name)
 		err = r.Client.Create(context.TODO(), crb)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create ClusterReaderRoleBinding", "Namespace", crb.Namespace, "Name", crb.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -648,7 +735,6 @@ func (r *AquaKubeEnforcerReconciler) createAquaServiceAccount(cr *operatorv1alph
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	sa := enforcerHelper.CreateKEServiceAccount(cr.Name,
 		cr.Namespace,
-		fmt.Sprintf("%s-requirments", cr.Name),
 		cr.Spec.Infrastructure.ServiceAccount)
 
 	// Set AquaKubeEnforcerKind instance as the owner and controller
@@ -663,6 +749,7 @@ func (r *AquaKubeEnforcerReconciler) createAquaServiceAccount(cr *operatorv1alph
 		reqLogger.Info("Creating a New Aqua Service Account", "ServiceAccount.Namespace", sa.Namespace, "ServiceAccount.Name", sa.Name)
 		err = r.Client.Create(context.TODO(), sa)
 		if err != nil {
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create ServiceAccount", "Namespace", sa.Namespace, "Name", sa.Name)
 			return reconcile.Result{}, err
 		}
 
@@ -681,7 +768,7 @@ func (r *AquaKubeEnforcerReconciler) addKubeEnforcerRole(cr *operatorv1alpha1.Aq
 	reqLogger.Info("Start creating kube-enforcer role")
 
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
-	role := enforcerHelper.CreateKubeEnforcerRole(cr.Name, cr.Namespace, consts.AquaKubeEnforcerClusterRoleBidingName, fmt.Sprintf("%s-requirments", cr.Name))
+	role := enforcerHelper.CreateKubeEnforcerRole(cr.Name, cr.Namespace, consts.AquaKubeEnforcerName)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
 	if err := controllerutil.SetControllerReference(cr, role, r.Scheme); err != nil {
@@ -692,10 +779,11 @@ func (r *AquaKubeEnforcerReconciler) addKubeEnforcerRole(cr *operatorv1alpha1.Aq
 	found := &rbacv1.Role{}
 	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: role.Name, Namespace: role.Namespace}, found)
 	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: Creating a New ClusterRole", "ClusterRole.Namespace", role.Namespace, "ClusterRole.Name", role.Name)
+		reqLogger.Info("Aqua KubeEnforcer: Creating a New Role", "Role.Namespace", role.Namespace, "Role.Name", role.Name)
 		err = r.Client.Create(context.TODO(), role)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create Role", "Namespace", role.Namespace, "Name", role.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -723,7 +811,7 @@ func (r *AquaKubeEnforcerReconciler) addKubeEnforcerRole(cr *operatorv1alpha1.Aq
 	}
 
 	// ClusterRole already exists - don't requeue
-	reqLogger.Info("Skip reconcile: Aqua ClusterRole Exists", "ClusterRole.Namespace", found.Namespace, "ClusterRole.Name", found.Name)
+	reqLogger.Info("Skip reconcile: Aqua Role Exists", "Role.Namespace", found.Namespace, "Role.Name", found.Name)
 	return reconcile.Result{Requeue: true}, nil
 }
 
@@ -735,10 +823,9 @@ func (r *AquaKubeEnforcerReconciler) addKERoleBinding(cr *operatorv1alpha1.AquaK
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	rb := enforcerHelper.CreateRoleBinding(cr.Name,
 		cr.Namespace,
-		consts.AquaKubeEnforcerClusterRoleBidingName,
-		"ke-rb",
+		consts.AquaKubeEnforcerName,
 		cr.Spec.Infrastructure.ServiceAccount,
-		consts.AquaKubeEnforcerClusterRoleBidingName)
+		consts.AquaKubeEnforcerName)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
 	if err := controllerutil.SetControllerReference(cr, rb, r.Scheme); err != nil {
@@ -749,10 +836,11 @@ func (r *AquaKubeEnforcerReconciler) addKERoleBinding(cr *operatorv1alpha1.AquaK
 	found := &rbacv1.RoleBinding{}
 	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: rb.Name, Namespace: rb.Namespace}, found)
 	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: Creating a New ClusterRoleBinding", "ClusterRoleBinding.Namespace", rb.Namespace, "ClusterRoleBinding.Name", rb.Name)
+		reqLogger.Info("Aqua KubeEnforcer: Creating a New RoleBinding", "RoleBinding.Namespace", rb.Namespace, "RoleBinding.Name", rb.Name)
 		err = r.Client.Create(context.TODO(), rb)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create RoleBinding", "Namespace", rb.Namespace, "Name", rb.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -761,11 +849,11 @@ func (r *AquaKubeEnforcerReconciler) addKERoleBinding(cr *operatorv1alpha1.AquaK
 	}
 
 	// RoleBinding already exists - don't requeue
-	reqLogger.Info("Skip reconcile: Aqua RoleBinding Exists", "RoleBinding.Namespace", found.Namespace, "Role.Name", found.Name)
+	reqLogger.Info("Skip reconcile: Aqua RoleBinding Exists", "RoleBinding.Namespace", found.Namespace, "RoleBinding.Name", found.Name)
 	return reconcile.Result{Requeue: true}, nil
 }
 
-func (r *AquaKubeEnforcerReconciler) addKEValidatingWebhook(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
+func (r *AquaKubeEnforcerReconciler) addKEValidatingWebhook(cr *operatorv1alpha1.AquaKubeEnforcer, caBundle []byte) (reconcile.Result, error) {
 	reqLogger := log.WithValues("KubeEnforcer Requirements Phase", "Create ValidatingWebhookConfiguration")
 	reqLogger.Info("Start creating ValidatingWebhookConfiguration")
 
@@ -777,29 +865,45 @@ func (r *AquaKubeEnforcerReconciler) addKEValidatingWebhook(cr *operatorv1alpha1
 		cr.Name,
 		cr.Namespace,
 		consts.AquaKubeEnforcerValidatingWebhookConfigurationName,
-		"ke-validatingwebhook",
-		consts.AquaKubeEnforcerClusterRoleBidingName,
-		r.Certs.CACert,
-		cr.Spec.MutatingWebhookTimeout,
+		consts.AquaKubeEnforcerName,
+		caBundle,
+		webhookTimeout(cr.Spec.ValidatingWebhookTimeout),
 	)
-
-	// Set AquaKubeEnforcer instance as the owner and controller
-	if err := controllerutil.SetControllerReference(cr, validWebhook, r.Scheme); err != nil {
-		return reconcile.Result{}, err
-	}
 
 	// Check if this ValidatingWebhookConfiguration already exists
 	found := &admissionv1.ValidatingWebhookConfiguration{}
 	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: validWebhook.Name, Namespace: validWebhook.Namespace}, found)
 	if err != nil && errors.IsNotFound(err) {
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New ValidatingWebhookConfiguration", "ValidatingWebhook.Namespace", validWebhook.Namespace, "ClusterRoleBinding.Name", validWebhook.Name)
+		err = patch.DefaultAnnotator.SetLastAppliedAnnotation(validWebhook)
+		if err != nil {
+			reqLogger.Error(err, "Unable to set default for k8s-objectmatcher", err)
+		}
+
 		err = r.Client.Create(context.TODO(), validWebhook)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create ValidatingWebhookConfiguration", "ValidatingWebhook.Namespace", validWebhook.Namespace, "ValidatingWebhook.Name", validWebhook.Name)
+			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	} else if err != nil {
 		return reconcile.Result{}, err
+	}
+
+	// Bring an existing webhook in line: rules, timeout, CA bundle and service
+	update, err := k8s.CheckForK8sObjectUpdate("AquaKubeEnforcer ValidatingWebhookConfiguration", found, validWebhook)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if update {
+		validWebhook.ResourceVersion = found.ResourceVersion
+		reqLogger.Info("Aqua KubeEnforcer: Updating ValidatingWebhookConfiguration", "ValidatingWebhook.Namespace", validWebhook.Namespace, "ValidatingWebhook.Name", validWebhook.Name)
+		err = r.Client.Update(context.TODO(), validWebhook)
+		if err != nil {
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to update ValidatingWebhookConfiguration", "ValidatingWebhook.Namespace", validWebhook.Namespace, "ValidatingWebhook.Name", validWebhook.Name)
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{}, nil
 	}
 
 	// ValidatingWebhookConfiguration already exists - don't requeue
@@ -807,7 +911,7 @@ func (r *AquaKubeEnforcerReconciler) addKEValidatingWebhook(cr *operatorv1alpha1
 	return reconcile.Result{Requeue: true}, nil
 }
 
-func (r *AquaKubeEnforcerReconciler) addKEMutatingWebhook(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
+func (r *AquaKubeEnforcerReconciler) addKEMutatingWebhook(cr *operatorv1alpha1.AquaKubeEnforcer, caBundle []byte) (reconcile.Result, error) {
 	reqLogger := log.WithValues("KubeEnforcer Requirements Phase", "Create MutatingWebhookConfiguration")
 	reqLogger.Info("Start creating MutatingWebhookConfiguration")
 
@@ -819,30 +923,46 @@ func (r *AquaKubeEnforcerReconciler) addKEMutatingWebhook(cr *operatorv1alpha1.A
 	mutateWebhook := enforcerHelper.CreateMutatingWebhook(
 		cr.Name,
 		cr.Namespace,
-		consts.AquaKubeEnforcerMutantingWebhookConfigurationName,
-		"ke-mutatingwebhook",
-		consts.AquaKubeEnforcerClusterRoleBidingName,
-		r.Certs.CACert,
-		cr.Spec.MutatingWebhookTimeout,
+		consts.AquaKubeEnforcerMutatingWebhookConfigurationName,
+		consts.AquaKubeEnforcerName,
+		caBundle,
+		webhookTimeout(cr.Spec.MutatingWebhookTimeout),
 	)
-
-	// Set AquaKubeEnforcer instance as the owner and controller
-	if err := controllerutil.SetControllerReference(cr, mutateWebhook, r.Scheme); err != nil {
-		return reconcile.Result{}, err
-	}
 
 	// Check if this MutatingWebhookConfiguration already exists
 	found := &admissionv1.MutatingWebhookConfiguration{}
 	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: mutateWebhook.Name, Namespace: mutateWebhook.Namespace}, found)
 	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: Creating a New MutatingWebhookConfiguration", "MutatingWebhook.Namespace", mutateWebhook.Namespace, "MutatingWebhook.Name", mutateWebhook.Name, "MutatingWebhook.Timeout")
+		reqLogger.Info("Aqua KubeEnforcer: Creating a New MutatingWebhookConfiguration", "MutatingWebhook.Namespace", mutateWebhook.Namespace, "MutatingWebhook.Name", mutateWebhook.Name)
+		err = patch.DefaultAnnotator.SetLastAppliedAnnotation(mutateWebhook)
+		if err != nil {
+			reqLogger.Error(err, "Unable to set default for k8s-objectmatcher", err)
+		}
+
 		err = r.Client.Create(context.TODO(), mutateWebhook)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create MutatingWebhookConfiguration", "MutatingWebhook.Namespace", mutateWebhook.Namespace, "MutatingWebhook.Name", mutateWebhook.Name)
+			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	} else if err != nil {
 		return reconcile.Result{}, err
+	}
+
+	// Bring an existing webhook in line: rules, timeout, CA bundle and service
+	update, err := k8s.CheckForK8sObjectUpdate("AquaKubeEnforcer MutatingWebhookConfiguration", found, mutateWebhook)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if update {
+		mutateWebhook.ResourceVersion = found.ResourceVersion
+		reqLogger.Info("Aqua KubeEnforcer: Updating MutatingWebhookConfiguration", "MutatingWebhook.Namespace", mutateWebhook.Namespace, "MutatingWebhook.Name", mutateWebhook.Name)
+		err = r.Client.Update(context.TODO(), mutateWebhook)
+		if err != nil {
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to update MutatingWebhookConfiguration", "MutatingWebhook.Namespace", mutateWebhook.Namespace, "MutatingWebhook.Name", mutateWebhook.Name)
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{}, nil
 	}
 
 	// MutatingWebhookConfiguration already exists - don't requeue
@@ -857,17 +977,11 @@ func (r *AquaKubeEnforcerReconciler) addKEConfigMap(cr *operatorv1alpha1.AquaKub
 
 	// Define a new ClusterRoleBinding object
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
-	deployStarboard := false
-	if cr.Spec.DeployStarboard != nil {
-		deployStarboard = true
-	}
 	configMap := enforcerHelper.CreateKEConfigMap(cr.Name,
 		cr.Namespace,
 		"aqua-csp-kube-enforcer",
-		"ke-configmap",
 		cr.Spec.Config.GatewayAddress,
-		cr.Spec.Config.ClusterName,
-		deployStarboard)
+		cr.Spec.Config.ClusterName)
 	// Adding configmap to the hashed data, for restart pods if token is changed
 	hash, err := extra.GenerateMD5ForSpec(configMap.Data)
 	if err != nil {
@@ -887,7 +1001,8 @@ func (r *AquaKubeEnforcerReconciler) addKEConfigMap(cr *operatorv1alpha1.AquaKub
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New ConfigMap", "ConfigMap.Namespace", configMap.Namespace, "ConfigMap.Name", configMap.Name)
 		err = r.Client.Create(context.TODO(), configMap)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create ConfigMap", "Namespace", configMap.Namespace, "Name", configMap.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -895,8 +1010,8 @@ func (r *AquaKubeEnforcerReconciler) addKEConfigMap(cr *operatorv1alpha1.AquaKub
 		return reconcile.Result{}, err
 	}
 
-	// Check if the ConfigMap Data, matches the found Data
-	if !equality.Semantic.DeepDerivative(configMap.Data, foundConfigMap.Data) {
+	// Check if the ConfigMap Data matches the found Data exactly, so keys no longer set are removed
+	if !equality.Semantic.DeepEqual(configMap.Data, foundConfigMap.Data) {
 		foundConfigMap = configMap
 		log.Info("Aqua KubeEnforcer: Updating ConfigMap", "ConfigMap.Namespace", foundConfigMap.Namespace, "ConfigMap.Name", foundConfigMap.Name)
 		err := r.Client.Update(context.TODO(), foundConfigMap)
@@ -908,7 +1023,7 @@ func (r *AquaKubeEnforcerReconciler) addKEConfigMap(cr *operatorv1alpha1.AquaKub
 		return reconcile.Result{Requeue: true}, nil
 	}
 
-	// MutatingWebhookConfiguration already exists - don't requeue
+	// ConfigMap already exists - don't requeue
 	reqLogger.Info("Skip reconcile: Aqua KubeEnforcer ConfigMap Exists", "ConfigMap.Namespace", foundConfigMap.Namespace, "ConfigMap.Name", foundConfigMap.Name)
 	return reconcile.Result{Requeue: true}, nil
 }
@@ -921,7 +1036,6 @@ func (r *AquaKubeEnforcerReconciler) addKESecretToken(cr *operatorv1alpha1.AquaK
 	tokenSecret := enforcerHelper.CreateKETokenSecret(cr.Name,
 		cr.Namespace,
 		"aqua-kube-enforcer-token",
-		"ke-token-secret",
 		cr.Spec.Token)
 	// Adding secret to the hashed data, for restart pods if token is changed
 	hash, err := extra.GenerateMD5ForSpec(tokenSecret.Data)
@@ -942,7 +1056,8 @@ func (r *AquaKubeEnforcerReconciler) addKESecretToken(cr *operatorv1alpha1.AquaK
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New token secret", "Secret.Namespace", tokenSecret.Namespace, "Secret.Name", tokenSecret.Name)
 		err = r.Client.Create(context.TODO(), tokenSecret)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create token secret", "Namespace", tokenSecret.Namespace, "Name", tokenSecret.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -967,41 +1082,125 @@ func (r *AquaKubeEnforcerReconciler) addKESecretToken(cr *operatorv1alpha1.AquaK
 	return reconcile.Result{Requeue: true}, nil
 }
 
-func (r *AquaKubeEnforcerReconciler) addKESecretSSL(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
+// addKESecretSSL makes sure kube-enforcer-ssl holds a CA and a server certificate for the KubeEnforcer
+// service, and returns them. The webhooks get the CA as their caBundle. Certificates already in the Secret
+// are reused, so they stay the same across operator restarts. New ones are generated when the Secret is
+// missing, has no CA (written by older operator versions) or no longer fits.
+func (r *AquaKubeEnforcerReconciler) addKESecretSSL(cr *operatorv1alpha1.AquaKubeEnforcer) (*KubeEnforcerCertificates, error) {
 	reqLogger := log.WithValues("KubeEnforcer Requirements Phase", "Create SSL Secret")
 	reqLogger.Info("Start creating ssl secret")
+
+	// Check if this object already exists
+	found := &corev1.Secret{}
+	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: "kube-enforcer-ssl", Namespace: cr.Namespace}, found)
+	if err != nil && !errors.IsNotFound(err) {
+		return nil, err
+	}
+	exists := err == nil
+
+	if exists {
+		certs := &KubeEnforcerCertificates{
+			CACert:     found.Data["ca.crt"],
+			ServerKey:  found.Data["aqua_ke.key"],
+			ServerCert: found.Data["aqua_ke.crt"],
+		}
+		reason := checkKECerts(certs, cr.Namespace)
+		if reason == "" {
+			// Adding the certificates to the hashed data, for restart pods if they change
+			hash, err := extra.GenerateMD5ForSpec(found.Data)
+			if err != nil {
+				return nil, err
+			}
+			cr.Spec.ConfigMapChecksum += hash
+
+			reqLogger.Info("Skip reconcile: Aqua KubeEnforcer SSL Secret Exists", "Secret.Namespace", found.Namespace, "Secret.Name", found.Name)
+			return certs, nil
+		}
+		reqLogger.Info("Aqua KubeEnforcer: Replacing the certificates in the ssl secret", "Secret.Namespace", found.Namespace, "Secret.Name", found.Name, "Reason", reason)
+	}
+
+	certs, err := createKECerts(cr.Namespace)
+	if err != nil {
+		return nil, err
+	}
 
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	sslSecret := enforcerHelper.CreateKESSLSecret(cr.Name,
 		cr.Namespace,
 		"kube-enforcer-ssl",
-		"ke-ssl-secret",
-		r.Certs.ServerKey,
-		r.Certs.ServerCert)
+		certs.ServerKey,
+		certs.ServerCert,
+		certs.CACert)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
 	if err := controllerutil.SetControllerReference(cr, sslSecret, r.Scheme); err != nil {
-		return reconcile.Result{}, err
+		return nil, err
 	}
 
-	// Check if this object already exists
-	found := &corev1.Secret{}
-	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: sslSecret.Name, Namespace: sslSecret.Namespace}, found)
-	if err != nil && errors.IsNotFound(err) {
+	if exists {
+		sslSecret.ResourceVersion = found.ResourceVersion
+		err = r.Client.Update(context.TODO(), sslSecret)
+	} else {
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New ssl secret", "Secret.Namespace", sslSecret.Namespace, "Secret.Name", sslSecret.Name)
 		err = r.Client.Create(context.TODO(), sslSecret)
-		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
-		}
+	}
+	if err != nil {
+		reqLogger.Error(err, "Aqua KubeEnforcer: Failed to write ssl secret", "Secret.Namespace", sslSecret.Namespace, "Secret.Name", sslSecret.Name)
+		return nil, err
+	}
 
-		return reconcile.Result{}, nil
-	} else if err != nil {
+	// Adding the certificates to the hashed data, for restart pods if they change
+	hash, err := extra.GenerateMD5ForSpec(sslSecret.Data)
+	if err != nil {
+		return nil, err
+	}
+	cr.Spec.ConfigMapChecksum += hash
+
+	return certs, nil
+}
+
+// defaultReplicas gives a new AquaKubeEnforcer one KubeEnforcer pod when the CR sets no number. The number
+// is written to the CR, so a later replicas: 0 is kept. An empty status marks a CR not reconciled yet.
+func (r *AquaKubeEnforcerReconciler) defaultReplicas(cr *operatorv1alpha1.AquaKubeEnforcer) error {
+	if cr.Status.State != "" || (cr.Spec.KubeEnforcerService != nil && cr.Spec.KubeEnforcerService.Replicas != 0) {
+		return nil
+	}
+
+	original := cr.DeepCopy()
+	if cr.Spec.KubeEnforcerService == nil {
+		cr.Spec.KubeEnforcerService = &operatorv1alpha1.AquaService{}
+	}
+	cr.Spec.KubeEnforcerService.Replicas = 1
+
+	log.Info("Aqua KubeEnforcer: No replicas set on the new AquaKubeEnforcer, using 1", "Request.Namespace", cr.Namespace, "Request.Name", cr.Name)
+	return r.Client.Patch(context.TODO(), cr, client.MergeFrom(original))
+}
+
+// failOrRetry handles an error from a reconcile step. An error that needs a change to the CR (a spec value
+// the operator or the API server rejects, or missing RBAC) marks the CR Failed and stops; a later spec change
+// or an operator restart tries again. Any other error is returned, so the request is retried with backoff.
+func (r *AquaKubeEnforcerReconciler) failOrRetry(cr *operatorv1alpha1.AquaKubeEnforcer, err error) (ctrl.Result, error) {
+	if !isPermanentError(err) {
 		return reconcile.Result{}, err
 	}
 
-	// object already exists - don't requeue
-	reqLogger.Info("Skip reconcile: Aqua KubeEnforcer SSL Secret Exists", "Secret.Namespace", found.Namespace, "Secret.Name", found.Name)
-	return reconcile.Result{Requeue: true}, nil
+	log.Error(err, "Aqua KubeEnforcer: Failed, waiting for a change to the AquaKubeEnforcer", "Request.Namespace", cr.Namespace, "Request.Name", cr.Name)
+	r.failedGenerations.Store(cr.UID, cr.Generation)
+	k8s.EmitErrorEvent(r.Recorder, err, cr, "Failed", "%s", err.Error())
+
+	if !reflect.DeepEqual(operatorv1alpha1.AquaDeploymentStateFailed, cr.Status.State) || cr.Status.Message != err.Error() {
+		cr.Status.State = operatorv1alpha1.AquaDeploymentStateFailed
+		cr.Status.Message = err.Error()
+		if updateErr := r.Client.Status().Update(context.TODO(), cr); updateErr != nil {
+			return reconcile.Result{}, updateErr
+		}
+	}
+	return reconcile.Result{}, nil
+}
+
+func isPermanentError(err error) bool {
+	var invalidSpec *specError
+	return syserrors.As(err, &invalidSpec) || errors.IsInvalid(err) || errors.IsBadRequest(err) || errors.IsForbidden(err)
 }
 
 func (r *AquaKubeEnforcerReconciler) addKEService(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
@@ -1011,8 +1210,7 @@ func (r *AquaKubeEnforcerReconciler) addKEService(cr *operatorv1alpha1.AquaKubeE
 	enforcerHelper := newAquaKubeEnforcerHelper(cr)
 	service := enforcerHelper.CreateKEService(cr.Name,
 		cr.Namespace,
-		consts.AquaKubeEnforcerClusterRoleBidingName,
-		"ke-service")
+		consts.AquaKubeEnforcerName)
 
 	// Set AquaKubeEnforcer instance as the owner and controller
 	if err := controllerutil.SetControllerReference(cr, service, r.Scheme); err != nil {
@@ -1026,7 +1224,8 @@ func (r *AquaKubeEnforcerReconciler) addKEService(cr *operatorv1alpha1.AquaKubeE
 		reqLogger.Info("Aqua KubeEnforcer: Creating a New service", "Service.Namespace", service.Namespace, "Service.Name", service.Name)
 		err = r.Client.Create(context.TODO(), service)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create Service", "Namespace", service.Namespace, "Name", service.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -1047,7 +1246,7 @@ func (r *AquaKubeEnforcerReconciler) CreateImagePullSecret(cr *operatorv1alpha1.
 	secret := secrets.CreatePullImageSecret(
 		cr.Name,
 		cr.Namespace,
-		"ke-image-pull-secret",
+		consts.AquaKubeEnforcerName,
 		cr.Spec.Config.ImagePullSecret,
 		*cr.Spec.RegistryData)
 
@@ -1063,6 +1262,7 @@ func (r *AquaKubeEnforcerReconciler) CreateImagePullSecret(cr *operatorv1alpha1.
 		reqLogger.Info("Creating a New Aqua Image Pull Secret", "Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
 		err = r.Client.Create(context.TODO(), secret)
 		if err != nil {
+			reqLogger.Error(err, "Aqua KubeEnforcer: Failed to create image pull secret", "Namespace", secret.Namespace, "Name", secret.Name)
 			return reconcile.Result{}, err
 		}
 
@@ -1144,97 +1344,36 @@ func (r *AquaKubeEnforcerReconciler) installAquaStarboard(cr *operatorv1alpha1.A
 
 func (r *AquaKubeEnforcerReconciler) KubeEnforcerFinalizer(cr *operatorv1alpha1.AquaKubeEnforcer) error {
 	reqLogger := log.WithValues("KubeEnforcer Finalizer Phase", "Remove KE-Webhooks")
-	reqLogger.Info("Start removing ValidatingWebhookConfiguration")
 
-	// Check if this ValidatingWebhookConfiguration exists
-	validatingWebhookConfiguration := &admissionv1.ValidatingWebhookConfiguration{}
-	err := r.Client.Get(context.TODO(), types.NamespacedName{Name: consts.AquaKubeEnforcerValidatingWebhookConfigurationName, Namespace: cr.Namespace}, validatingWebhookConfiguration)
-
-	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: ValidatingWebhookConfiguration is not found")
-	} else if err != nil {
-		return err
+	// Cluster-scoped objects; an object that was never created (for example the cluster reader binding
+	// outside OpenShift) or is already gone counts as removed
+	objects := []struct {
+		kind string
+		name string
+		obj  client.Object
+	}{
+		{"ValidatingWebhookConfiguration", consts.AquaKubeEnforcerValidatingWebhookConfigurationName, &admissionv1.ValidatingWebhookConfiguration{}},
+		{"MutatingWebhookConfiguration", consts.AquaKubeEnforcerMutatingWebhookConfigurationName, &admissionv1.MutatingWebhookConfiguration{}},
+		{"ClusterRoleBinding", consts.AquaKubeEnforcerName, &rbacv1.ClusterRoleBinding{}},
+		{"ClusterReaderRoleBinding", consts.AquaKubeEnforcerSAClusterReaderRoleBind, &rbacv1.ClusterRoleBinding{}},
+		{"ClusterRole", consts.AquaKubeEnforcerName, &rbacv1.ClusterRole{}},
 	}
 
-	if validatingWebhookConfiguration != nil {
-		err = r.Client.Delete(context.TODO(), validatingWebhookConfiguration)
-		if err != nil {
+	for _, o := range objects {
+		reqLogger.Info(fmt.Sprintf("Start removing %s", o.kind))
+		err := r.Client.Get(context.TODO(), types.NamespacedName{Name: o.name, Namespace: cr.Namespace}, o.obj)
+		if errors.IsNotFound(err) {
+			reqLogger.Info(fmt.Sprintf("Aqua KubeEnforcer: %s is not found", o.kind))
+			continue
+		} else if err != nil {
 			return err
 		}
-		reqLogger.Info("Successfully removed ValidatingWebhookConfiguration")
-	}
 
-	// Check if this ValidatingWebhookConfiguration exists
-	reqLogger.Info("Start removing MutatingWebhookConfiguration")
-	mutatingWebhookConfiguration := &admissionv1.MutatingWebhookConfiguration{}
-	err = r.Client.Get(context.TODO(), types.NamespacedName{Name: consts.AquaKubeEnforcerMutantingWebhookConfigurationName, Namespace: cr.Namespace}, mutatingWebhookConfiguration)
-
-	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: MutatingWebhookConfiguration is not found")
-	} else if err != nil {
-		return err
-	}
-
-	if mutatingWebhookConfiguration != nil {
-		err = r.Client.Delete(context.TODO(), mutatingWebhookConfiguration)
-		if err != nil {
+		err = r.Client.Delete(context.TODO(), o.obj)
+		if client.IgnoreNotFound(err) != nil {
 			return err
 		}
-		reqLogger.Info("Successfully removed MutatingWebhookConfiguration")
-	}
-
-	// Check if this ClusterRoleBinding exists
-	cRoleBinding := &rbacv1.ClusterRoleBinding{}
-	err = r.Client.Get(context.TODO(), types.NamespacedName{Name: consts.AquaKubeEnforcerClusterRoleBidingName, Namespace: cr.Namespace}, cRoleBinding)
-
-	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: ClusterRoleBinding is not found")
-	} else if err != nil {
-		return err
-	}
-
-	if validatingWebhookConfiguration != nil {
-		err = r.Client.Delete(context.TODO(), cRoleBinding)
-		if err != nil {
-			return err
-		}
-		reqLogger.Info("Successfully removed clusterRoleBinding")
-	}
-
-	// Check if this ClusterReaderRoleBinding exists
-	cRoleReaderRoleBinding := &rbacv1.ClusterRoleBinding{}
-	err = r.Client.Get(context.TODO(), types.NamespacedName{Name: consts.AquaKubeEnforcerSAClusterReaderRoleBind, Namespace: cr.Namespace}, cRoleReaderRoleBinding)
-
-	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: ClusterReaderRoleBinding is not found")
-	} else if err != nil {
-		return err
-	}
-
-	if validatingWebhookConfiguration != nil {
-		err = r.Client.Delete(context.TODO(), cRoleReaderRoleBinding)
-		if err != nil {
-			return err
-		}
-		reqLogger.Info("Successfully removed ClusterReaderRoleBinding")
-	}
-
-	// Check if this ClusterRole exists
-	cRole := &rbacv1.ClusterRole{}
-	err = r.Client.Get(context.TODO(), types.NamespacedName{Name: consts.AquaKubeEnforcerClusterRoleName}, cRole)
-
-	if err != nil && errors.IsNotFound(err) {
-		reqLogger.Info("Aqua KubeEnforcer: ClusterRole is not found")
-	} else if err != nil {
-		return err
-	}
-
-	if cRole != nil {
-		err = r.Client.Delete(context.TODO(), cRole)
-		if err != nil {
-			return err
-		}
-		reqLogger.Info("Successfully removed ClusterRole")
+		reqLogger.Info(fmt.Sprintf("Successfully removed %s", o.kind))
 	}
 
 	reqLogger.Info("Successfully Finalized")

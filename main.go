@@ -148,9 +148,9 @@ func main() {
 		os.Exit(1)
 	}
 	if err = (&aquakubeenforcer.AquaKubeEnforcerReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Certs:  aquakubeenforcer.GetKECerts(),
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorderFor("aquakubeenforcer-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "AquaKubeEnforcer")
 		os.Exit(1)

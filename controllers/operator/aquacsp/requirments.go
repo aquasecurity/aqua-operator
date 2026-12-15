@@ -63,7 +63,7 @@ func (r *AquaCspReconciler) CreateImagePullSecret(cr *operatorv1alpha1.AquaCsp) 
 }
 
 func (r *AquaCspReconciler) CreateDbPasswordSecret(cr *operatorv1alpha1.AquaCsp, name, key, password string) (reconcile.Result, error) {
-	reqLogger := log.WithValues("Csp Requirments Phase", "Create Db Password Secret")
+	reqLogger := log.WithValues("Csp Requirements Phase", "Create Db Password Secret")
 	reqLogger.Info("Start creating aqua db password secret")
 
 	// Define a new secret object
@@ -101,7 +101,7 @@ func (r *AquaCspReconciler) CreateDbPasswordSecret(cr *operatorv1alpha1.AquaCsp,
 }
 
 func (r *AquaCspReconciler) CreateAquaServiceAccount(cr *operatorv1alpha1.AquaCsp) (reconcile.Result, error) {
-	reqLogger := log.WithValues("Csp Requirments Phase", "Create Aqua Service Account")
+	reqLogger := log.WithValues("Csp Requirements Phase", "Create Aqua Service Account")
 	reqLogger.Info("Start creating aqua service account")
 
 	if len(cr.Spec.Common.ImagePullSecret) > 0 {
@@ -145,7 +145,7 @@ func (r *AquaCspReconciler) CreateAquaServiceAccount(cr *operatorv1alpha1.AquaCs
 }
 
 func (r *AquaCspReconciler) CreateRoute(cr *operatorv1alpha1.AquaCsp) (reconcile.Result, error) {
-	reqLogger := log.WithValues("Csp Requirments Phase", "Create route")
+	reqLogger := log.WithValues("Csp Requirements Phase", "Create route")
 	reqLogger.Info("Start creating openshift route")
 
 	route := ocp.NewRoute(cr.Name, cr.Namespace, fmt.Sprintf("%s-server", cr.Name), 8080)

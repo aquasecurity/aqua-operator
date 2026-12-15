@@ -51,6 +51,8 @@ type AquaKubeEnforcerStatus struct {
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
 	State AquaDeploymentState `json:"state"`
+	// Message explains a Failed state
+	Message string `json:"message,omitempty"`
 }
 
 //+kubebuilder:object:root=true

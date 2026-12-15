@@ -3,9 +3,11 @@ package aquakubeenforcer
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/aquasecurity/aqua-operator/apis/aquasecurity/v1alpha1"
 	operatorv1alpha1 "github.com/aquasecurity/aqua-operator/apis/operator/v1alpha1"
+	"github.com/aquasecurity/aqua-operator/pkg/consts"
 	"github.com/aquasecurity/aqua-operator/pkg/utils/extra"
 	rbac2 "github.com/aquasecurity/aqua-operator/pkg/utils/k8s/rbac"
 
@@ -18,8 +20,42 @@ import (
 )
 
 const (
-	WebhookTimeout int32 = 5
+	// WebhookTimeout is used when the CR doesn't set a webhook timeout, as in the Helm chart
+	WebhookTimeout int32 = 2
 )
+
+// specError is a CR value the operator can't use; only a change to the CR fixes it
+type specError struct {
+	msg string
+}
+
+func (e *specError) Error() string {
+	return e.msg
+}
+
+// validateSpec checks the CR before anything is created. The bundle CRD has no schema, so the API server
+// doesn't check these values.
+func validateSpec(cr *operatorv1alpha1.AquaKubeEnforcer) error {
+	if err := checkWebhookTimeout("spec.validatingWebhookTimeout", cr.Spec.ValidatingWebhookTimeout); err != nil {
+		return err
+	}
+	return checkWebhookTimeout("spec.mutatingWebhookTimeout", cr.Spec.MutatingWebhookTimeout)
+}
+
+func checkWebhookTimeout(field string, timeout int) error {
+	if timeout < 0 || timeout > 30 {
+		return &specError{msg: fmt.Sprintf("%s: %d is out of range, set 1-30 or leave it unset for the default %d", field, timeout, WebhookTimeout)}
+	}
+	return nil
+}
+
+// webhookTimeout returns the webhook timeout for a CR value that passed validateSpec; 0 means unset
+func webhookTimeout(timeout int) int {
+	if timeout == 0 {
+		return int(WebhookTimeout)
+	}
+	return timeout
+}
 
 // EnforcerParameters :
 type KubeEnforcerParameters struct {
@@ -41,6 +77,13 @@ func newAquaKubeEnforcerHelper(cr *operatorv1alpha1.AquaKubeEnforcer) *AquaKubeE
 	}
 }
 
+// isOpenShift tells whether the CR deploys on OpenShift; Reconcile has filled in the platform by then
+func (enf *AquaKubeEnforcerHelper) isOpenShift() bool {
+	infra := enf.Parameters.KubeEnforcer.Spec.Infrastructure
+	return infra != nil && strings.ToLower(infra.Platform) == consts.OpenShiftPlatform
+}
+
+// CreateKubeEnforcerClusterRole builds the KubeEnforcer ClusterRole with the rules of the Helm kube-enforcer chart
 func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerClusterRole(name string, namespace string) *rbacv1.ClusterRole {
 	rules := []rbacv1.PolicyRule{
 		{
@@ -62,6 +105,12 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerClusterRole(name string, na
 				"clusterrolebindings",
 				"componentstatuses",
 				"services",
+				"persistentvolumes",
+				"persistentvolumeclaims",
+				"ingresses",
+				"networkpolicies",
+				"customresourcedefinitions",
+				"globalnetworkpolicies",
 			},
 			Verbs: []string{
 				"get", "list", "watch",
@@ -98,7 +147,7 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerClusterRole(name string, na
 				"configmaps",
 			},
 			Verbs: []string{
-				"get", "list", "watch", "update", "create",
+				"get", "list", "watch",
 			},
 		},
 		{
@@ -126,17 +175,193 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerClusterRole(name string, na
 				"get", "list", "watch",
 			},
 		},
+		{
+			APIGroups: []string{
+				"",
+			},
+			Resources: []string{
+				"serviceaccounts",
+			},
+			Verbs: []string{
+				"get", "list", "watch",
+			},
+		},
+		{
+			APIGroups: []string{
+				"crd.projectcalico.org",
+			},
+			Resources: []string{
+				"globalnetworkpolicies",
+			},
+			Verbs: []string{
+				"get", "list", "watch",
+			},
+		},
+		{
+			APIGroups: []string{
+				"",
+			},
+			Resources: []string{
+				"persistentvolumes",
+				"persistentvolumeclaims",
+			},
+			Verbs: []string{
+				"get", "list", "watch",
+			},
+		},
+		{
+			APIGroups: []string{
+				"networking.k8s.io",
+			},
+			Resources: []string{
+				"ingresses",
+				"networkpolicies",
+			},
+			Verbs: []string{
+				"get", "list", "watch",
+			},
+		},
+		{
+			APIGroups: []string{
+				"argoproj.io",
+			},
+			Resources: []string{
+				"rollouts",
+			},
+			Verbs: []string{
+				"get", "list", "watch",
+			},
+		},
+	}
+	if enf.isOpenShift() {
+		rules = append(rules, []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{
+					"operator.openshift.io",
+				},
+				Resources: []string{
+					"imagecontentsourcepolicies",
+					"openshiftapiservers",
+					"kubeapiservers",
+				},
+				Verbs: []string{
+					"get", "list", "watch",
+				},
+			},
+			{
+				APIGroups: []string{
+					"config.openshift.io",
+				},
+				Resources: []string{
+					"imagedigestmirrorsets",
+					"imagetagmirrorsets",
+				},
+				Verbs: []string{
+					"get", "list", "watch",
+				},
+			},
+			{
+				APIGroups: []string{
+					"apps.openshift.io",
+				},
+				Resources: []string{
+					"deploymentconfigs",
+				},
+				Verbs: []string{
+					"get", "list", "watch",
+				},
+			},
+			{
+				APIGroups: []string{
+					"*",
+				},
+				Resources: []string{
+					"pods",
+					"namespaces",
+				},
+				Verbs: []string{
+					"create", "delete",
+				},
+			},
+			{
+				APIGroups: []string{
+					"",
+				},
+				Resources: []string{
+					"pods/exec",
+				},
+				Verbs: []string{
+					"create",
+				},
+			},
+			{
+				APIGroups: []string{
+					"",
+				},
+				Resources: []string{
+					"endpoints",
+				},
+				Verbs: []string{
+					"list",
+				},
+			},
+			{
+				APIGroups: []string{
+					"config.openshift.io",
+				},
+				Resources: []string{
+					"clusteroperators",
+				},
+				Verbs: []string{
+					"get", "list",
+				},
+			},
+			{
+				APIGroups: []string{
+					"security.openshift.io",
+				},
+				Resources: []string{
+					"securitycontextconstraints",
+				},
+				Verbs: []string{
+					"get", "list",
+				},
+			},
+			{
+				APIGroups: []string{
+					"machineconfiguration.openshift.io",
+				},
+				Resources: []string{
+					"machineconfigs",
+					"machineconfigpools",
+				},
+				Verbs: []string{
+					"get", "list",
+				},
+			},
+			{
+				APIGroups: []string{
+					"",
+				},
+				Resources: []string{
+					"pods/log",
+				},
+				Verbs: []string{
+					"get",
+				},
+			},
+		}...)
 	}
 
-	crole := rbac2.CreateClusterRole(name, namespace, "aqua-kube-enforcer", fmt.Sprintf("%s-rbac", "aqua-ke"), "Deploy Aqua Discovery Cluster Role", rules)
+	crole := rbac2.CreateClusterRole(name, namespace, consts.AquaKubeEnforcerName, consts.AquaKubeEnforcerName, "Deploy Aqua Discovery Cluster Role", rules)
 
 	return crole
 }
 
 // CreateServiceAccount Create new service account
-func (enf *AquaKubeEnforcerHelper) CreateKEServiceAccount(cr, namespace, app, name string) *corev1.ServiceAccount {
+func (enf *AquaKubeEnforcerHelper) CreateKEServiceAccount(cr, namespace, name string) *corev1.ServiceAccount {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
@@ -159,9 +384,9 @@ func (enf *AquaKubeEnforcerHelper) CreateKEServiceAccount(cr, namespace, app, na
 	return sa
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateClusterRoleBinding(cr, namespace, name, app, sa, clusterrole string) *rbacv1.ClusterRoleBinding {
+func (enf *AquaKubeEnforcerHelper) CreateClusterRoleBinding(cr, namespace, name, sa, clusterrole string) *rbacv1.ClusterRoleBinding {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
@@ -196,7 +421,8 @@ func (enf *AquaKubeEnforcerHelper) CreateClusterRoleBinding(cr, namespace, name,
 	return crb
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerRole(cr, namespace, name, app string) *rbacv1.Role {
+// CreateKubeEnforcerRole builds the KubeEnforcer Role with the rules of the Helm kube-enforcer chart
+func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerRole(cr, namespace, name string) *rbacv1.Role {
 	rules := []rbacv1.PolicyRule{
 		{
 			APIGroups: []string{
@@ -236,15 +462,39 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerRole(cr, namespace, name, a
 				"*",
 			},
 			Resources: []string{
-				"pods",
+				"secrets",
 			},
 			Verbs: []string{
 				"create", "delete",
 			},
 		},
+		{
+			APIGroups: []string{
+				"*",
+			},
+			Resources: []string{
+				"configmaps",
+			},
+			Verbs: []string{
+				"update", "create",
+			},
+		},
+	}
+	if enf.isOpenShift() {
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups: []string{
+				"*",
+			},
+			Resources: []string{
+				"pods",
+			},
+			Verbs: []string{
+				"create", "delete",
+			},
+		})
 	}
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
@@ -269,9 +519,9 @@ func (enf *AquaKubeEnforcerHelper) CreateKubeEnforcerRole(cr, namespace, name, a
 	return role
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateRoleBinding(cr, namespace, name, app, sa, role string) *rbacv1.RoleBinding {
+func (enf *AquaKubeEnforcerHelper) CreateRoleBinding(cr, namespace, name, sa, role string) *rbacv1.RoleBinding {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
@@ -306,15 +556,17 @@ func (enf *AquaKubeEnforcerHelper) CreateRoleBinding(cr, namespace, name, app, s
 	return rb
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateValidatingWebhook(cr, namespace, name, app, keService string, caBundle []byte, validatingWebhookTimeout int) *admissionv1.ValidatingWebhookConfiguration {
+func (enf *AquaKubeEnforcerHelper) CreateValidatingWebhook(cr, namespace, name, keService string, caBundle []byte, validatingWebhookTimeout int) *admissionv1.ValidatingWebhookConfiguration {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
 	annotations := map[string]string{
 		"description": "Deploy Aqua ValidatingWebhookConfiguration",
 	}
+	// Set explicitly: the API server defaults it to "*", and a rule without it never matches the stored webhook
+	scope := admissionv1.AllScopes
 	rules := []admissionv1.RuleWithOperations{
 		{
 			Operations: []admissionv1.OperationType{
@@ -322,6 +574,7 @@ func (enf *AquaKubeEnforcerHelper) CreateValidatingWebhook(cr, namespace, name, 
 				admissionv1.Update,
 			},
 			Rule: admissionv1.Rule{
+				Scope: &scope,
 				APIGroups: []string{
 					"*",
 				},
@@ -331,9 +584,14 @@ func (enf *AquaKubeEnforcerHelper) CreateValidatingWebhook(cr, namespace, name, 
 				Resources: []string{
 					"pods",
 					"deployments",
+					"deployments/scale",
+					"deploymentconfigs",
 					"replicasets",
+					"replicasets/scale",
 					"replicationcontrollers",
+					"replicationcontrollers/scale",
 					"statefulsets",
+					"statefulsets/scale",
 					"daemonsets",
 					"jobs",
 					"cronjobs",
@@ -344,6 +602,30 @@ func (enf *AquaKubeEnforcerHelper) CreateValidatingWebhook(cr, namespace, name, 
 					"clusterroles",
 					"clusterrolebindings",
 					"customresourcedefinitions",
+					"persistentvolumes",
+					"persistentvolumeclaims",
+					"ingresses",
+					"networkpolicies",
+					"globalnetworkpolicies",
+				},
+			},
+		},
+		{
+			Operations: []admissionv1.OperationType{
+				admissionv1.Create,
+				admissionv1.Update,
+			},
+			Rule: admissionv1.Rule{
+				Scope: &scope,
+				APIGroups: []string{
+					"argoproj.io",
+				},
+				APIVersions: []string{
+					"v1alpha1",
+				},
+				Resources: []string{
+					"rollouts",
+					"rollouts/scale",
 				},
 			},
 		},
@@ -358,7 +640,6 @@ func (enf *AquaKubeEnforcerHelper) CreateValidatingWebhook(cr, namespace, name, 
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
-			Namespace:   namespace,
 			Labels:      labels,
 			Annotations: annotations,
 		},
@@ -385,15 +666,17 @@ func (enf *AquaKubeEnforcerHelper) CreateValidatingWebhook(cr, namespace, name, 
 	return validWebhook
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateMutatingWebhook(cr, namespace, name, app, keService string, caBundle []byte, mutatingWebhookTimeout int) *admissionv1.MutatingWebhookConfiguration {
+func (enf *AquaKubeEnforcerHelper) CreateMutatingWebhook(cr, namespace, name, keService string, caBundle []byte, mutatingWebhookTimeout int) *admissionv1.MutatingWebhookConfiguration {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
 	annotations := map[string]string{
 		"description": "Deploy Aqua MutatingWebhookConfiguration",
 	}
+	// Set explicitly: the API server defaults it to "*", and a rule without it never matches the stored webhook
+	scope := admissionv1.AllScopes
 	rules := []admissionv1.RuleWithOperations{
 		{
 			Operations: []admissionv1.OperationType{
@@ -401,11 +684,12 @@ func (enf *AquaKubeEnforcerHelper) CreateMutatingWebhook(cr, namespace, name, ap
 				admissionv1.Update,
 			},
 			Rule: admissionv1.Rule{
+				Scope: &scope,
 				APIGroups: []string{
 					"*",
 				},
 				APIVersions: []string{
-					"v1",
+					"*",
 				},
 				Resources: []string{
 					"pods",
@@ -424,7 +708,6 @@ func (enf *AquaKubeEnforcerHelper) CreateMutatingWebhook(cr, namespace, name, ap
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
-			Namespace:   namespace,
 			Labels:      labels,
 			Annotations: annotations,
 		},
@@ -452,7 +735,9 @@ func (enf *AquaKubeEnforcerHelper) CreateMutatingWebhook(cr, namespace, name, ap
 	return mutateWebhook
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateKEConfigMap(cr, namespace, name, app, gwAddress, clusterName string, starboard bool) *corev1.ConfigMap {
+// CreateKEConfigMap builds the KubeEnforcer ConfigMap with the keys of the Helm kube-enforcer chart; the
+// certificate paths and CLUSTER_NAME are the operator's own
+func (enf *AquaKubeEnforcerHelper) CreateKEConfigMap(cr, namespace, name, gwAddress, clusterName string) *corev1.ConfigMap {
 	configMapData := map[string]string{
 		"AQUA_ENABLE_CACHE":            "yes",
 		"AQUA_CACHE_EXPIRATION_PERIOD": "60",
@@ -461,19 +746,22 @@ func (enf *AquaKubeEnforcerHelper) CreateKEConfigMap(cr, namespace, name, app, g
 		"AQUA_GATEWAY_SECURE_ADDRESS":  gwAddress,
 		"AQUA_TLS_PORT":                "8443",
 		"CLUSTER_NAME":                 clusterName,
-	}
-	if starboard {
-		configMapData["AQUA_KAP_ADD_ALL_CONTROL"] = "true"
-		configMapData["AQUA_WATCH_CONFIG_AUDIT_REPORT"] = "true"
+		"AQUA_HEALTH_MONITOR_PORT":     "8080",
+		"AQUA_PROMETHEUS_PORT":         "8996",
+		"SCALOCK_LOG_LEVEL":            "INFO",
+		"AQUA_LOGICAL_NAME":            "",
+		"AQUA_KAP_ADD_ALL_CONTROL":     "true",
+		"AQUA_KB_SCAN_TAINTED_NODES":   "true",
+		"AQUA_NODE_LABELS_TO_SKIP_KB":  "",
 	}
 
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
 	annotations := map[string]string{
-		"description": "Deploy Aqua KubeEnfocer ConfigMap",
+		"description": "Deploy Aqua KubeEnforcer ConfigMap",
 	}
 	configMap := &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
@@ -492,14 +780,14 @@ func (enf *AquaKubeEnforcerHelper) CreateKEConfigMap(cr, namespace, name, app, g
 	return configMap
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateKETokenSecret(cr, namespace, name, app, token string) *corev1.Secret {
+func (enf *AquaKubeEnforcerHelper) CreateKETokenSecret(cr, namespace, name, token string) *corev1.Secret {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
 	annotations := map[string]string{
-		"description": "Deploy Aqua KubeEnfocer token secret",
+		"description": "Deploy Aqua KubeEnforcer token secret",
 	}
 	tokenSecret := &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{
@@ -520,9 +808,10 @@ func (enf *AquaKubeEnforcerHelper) CreateKETokenSecret(cr, namespace, name, app,
 	return tokenSecret
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateKESSLSecret(cr, namespace, name, app string, secretKey, secretCert []byte) *corev1.Secret {
+// CreateKESSLSecret builds kube-enforcer-ssl, the operator's equivalent of the Helm chart's aqua-kube-enforcer-certs
+func (enf *AquaKubeEnforcerHelper) CreateKESSLSecret(cr, namespace, name string, secretKey, secretCert, caCert []byte) *corev1.Secret {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
@@ -543,15 +832,16 @@ func (enf *AquaKubeEnforcerHelper) CreateKESSLSecret(cr, namespace, name, app st
 		Data: map[string][]byte{
 			"aqua_ke.key": secretKey,
 			"aqua_ke.crt": secretCert,
+			"ca.crt":      caCert,
 		},
 	}
 
 	return sslSecret
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateKEService(cr, namespace, name, app string) *corev1.Service {
+func (enf *AquaKubeEnforcerHelper) CreateKEService(cr, namespace, name string) *corev1.Service {
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr,
 	}
@@ -589,7 +879,7 @@ func (enf *AquaKubeEnforcerHelper) CreateKEService(cr, namespace, name, app stri
 	return service
 }
 
-func (enf *AquaKubeEnforcerHelper) CreateKEDeployment(cr *operatorv1alpha1.AquaKubeEnforcer, name, app, registry, tag, pullPolicy, repository string) *appsv1.Deployment {
+func (enf *AquaKubeEnforcerHelper) CreateKEDeployment(cr *operatorv1alpha1.AquaKubeEnforcer, name, registry, tag, pullPolicy, repository string) *appsv1.Deployment {
 
 	image := os.Getenv("RELATED_IMAGE_KUBE_ENFORCER")
 	if image == "" {
@@ -597,7 +887,7 @@ func (enf *AquaKubeEnforcerHelper) CreateKEDeployment(cr *operatorv1alpha1.AquaK
 	}
 
 	labels := map[string]string{
-		"app":                app,
+		"app":                consts.AquaKubeEnforcerName,
 		"deployedby":         "aqua-operator",
 		"aquasecoperator_cr": cr.Name,
 		"aqua.component":     "kubeenforcer",
@@ -619,6 +909,11 @@ func (enf *AquaKubeEnforcerHelper) CreateKEDeployment(cr *operatorv1alpha1.AquaK
 		},
 		{
 			ContainerPort: 8080,
+			Protocol:      corev1.ProtocolTCP,
+		},
+		{
+			Name:          "prometheus",
+			ContainerPort: 8996,
 			Protocol:      corev1.ProtocolTCP,
 		},
 	}
@@ -656,11 +951,6 @@ func (enf *AquaKubeEnforcerHelper) CreateKEDeployment(cr *operatorv1alpha1.AquaK
 						FSGroup:    &fsGroup,
 					},
 					ServiceAccountName: cr.Spec.Infrastructure.ServiceAccount,
-					ImagePullSecrets: []corev1.LocalObjectReference{
-						{
-							Name: cr.Spec.Config.ImagePullSecret,
-						},
-					},
 					Volumes: []corev1.Volume{
 						{
 							Name: "kube-enforcer-ssl",
@@ -792,6 +1082,14 @@ func (enf *AquaKubeEnforcerHelper) CreateKEDeployment(cr *operatorv1alpha1.AquaK
 		}
 		deployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(deployment.Spec.Template.Spec.Containers[0].VolumeMounts, mtlsAquaKubeEnforcerVolumeMount...)
 		deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, mtlsAquaKubeEnforcerVolume...)
+	}
+
+	if len(cr.Spec.Config.ImagePullSecret) != 0 {
+		deployment.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{
+			{
+				Name: cr.Spec.Config.ImagePullSecret,
+			},
+		}
 	}
 
 	return deployment
