@@ -16,4 +16,5 @@ spec:
     pullPolicy: IfNotPresent
   deploy:
     replicas: 1
+  operator_cluster_compliance_enabled: "false"
 
