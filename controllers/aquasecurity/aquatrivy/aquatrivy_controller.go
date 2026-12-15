@@ -204,7 +204,8 @@ func (r *AquaTrivyReconciler) addTrivyDeployment(cr *aquasecurityv1alpha1.AquaTr
 
 		err = r.Client.Create(context.TODO(), deployment)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua Trivy: Failed to create Deployment", "Deployment.Namespace", deployment.Namespace, "Deployment.Name", deployment.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -300,7 +301,8 @@ func (r *AquaTrivyReconciler) addTrivyClusterRole(cr *aquasecurityv1alpha1.AquaT
 		reqLogger.Info("Aqua Trivy: Creating a New ClusterRole", "ClusterRole.Namespace", crole.Namespace, "ClusterRole.Name", crole.Name)
 		err = r.Client.Create(context.TODO(), crole)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua Trivy: Failed to create ClusterRole", "ClusterRole.Name", crole.Name)
+			return reconcile.Result{}, err
 		}
 
 		return reconcile.Result{}, nil
@@ -381,7 +383,8 @@ func (r *AquaTrivyReconciler) addTrivyClusterRoleBinding(cr *aquasecurityv1alpha
 		reqLogger.Info("Aqua Trivy: Creating a New ClusterRoleBinding", "ClusterRoleBinding.Namespace", crb.Namespace, "ClusterRoleBinding.Name", crb.Name)
 		err = r.Client.Create(context.TODO(), crb)
 		if err != nil {
-			return reconcile.Result{Requeue: true}, nil
+			reqLogger.Error(err, "Aqua Trivy: Failed to create ClusterRoleBinding", "ClusterRoleBinding.Name", crb.Name)
+			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	} else if err != nil {
@@ -420,7 +423,7 @@ func (r *AquaTrivyReconciler) addTrivyConfigMap(cr *aquasecurityv1alpha1.AquaTri
 		err = r.Client.Create(context.TODO(), configMap)
 		if err != nil {
 			reqLogger.Error(err, fmt.Sprintf("Failed to create configmap name: %s", configMap.Name))
-			return reconcile.Result{Requeue: true}, nil
+			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	} else if err != nil {
