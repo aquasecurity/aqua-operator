@@ -7,6 +7,7 @@ spec:
   infra:
     serviceAccount: trivy-operator
     version: "0.37.0"
+    requirements: false
   config:
     imagePullSecret: aqua-registry
   image:
