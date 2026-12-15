@@ -625,12 +625,19 @@ func (enf *AquaTrivyHelper) CreateTrivyDeployment(cr *aquasecurityv1alpha1.AquaT
 	allowPrivilegeEscalation := false
 
 	envVars := enf.getTrivyEnvVars(cr)
+	// The selector can't change after the Deployment is created, so it leaves out the version label;
+	// otherwise the update fails after a trivy-operator version bump. Same as the trivy-operator chart.
 	selectors := map[string]string{
 		"app":                          "trivy-operator",
 		"app.kubernetes.io/name":       "trivy-operator",
 		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    consts.TrivyVersion,
 		"app.kubernetes.io/managed-by": "aqua-operator",
+	}
+	podLabels := map[string]string{
+		"app.kubernetes.io/version": consts.TrivyVersion,
+	}
+	for k, v := range selectors {
+		podLabels[k] = v
 	}
 
 	ports := []corev1.ContainerPort{
@@ -665,7 +672,7 @@ func (enf *AquaTrivyHelper) CreateTrivyDeployment(cr *aquasecurityv1alpha1.AquaT
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: selectors,
+					Labels: podLabels,
 					Annotations: map[string]string{
 						"ConfigMapChecksum": cr.Spec.ConfigMapChecksum,
 					},
