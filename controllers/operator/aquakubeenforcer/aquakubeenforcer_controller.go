@@ -45,8 +45,11 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -737,9 +740,53 @@ func (r *AquaKubeEnforcerReconciler) reconcileKubeEnforcerSCC(cr *operatorv1alph
 		return reconcile.Result{}, err
 	}
 
-	// SCC exists - follow the same convention as other controller resources (create-if-missing only).
+	// SCC exists - make sure it still admits the KubeEnforcer service account. Users added to it
+	// by hand are kept.
+	desiredUsers, _, err := unstructured.NestedStringSlice(desired.Object, "users")
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	foundUsers, _, err := unstructured.NestedStringSlice(found.Object, "users")
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	missing := false
+	for _, user := range desiredUsers {
+		if !sets.NewString(foundUsers...).Has(user) {
+			foundUsers = append(foundUsers, user)
+			missing = true
+		}
+	}
+	if missing {
+		if err := unstructured.SetNestedStringSlice(found.Object, foundUsers, "users"); err != nil {
+			return reconcile.Result{}, err
+		}
+		reqLogger.Info("Updating SCC users", "SCC.Name", found.GetName())
+		if err := r.Client.Update(context.TODO(), found); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{Requeue: true}, nil
+	}
+
 	reqLogger.Info("Skip reconcile: SCC already exists", "SCC.Name", found.GetName())
 	return reconcile.Result{Requeue: true}, nil
+}
+
+// removeKubeEnforcerSCC deletes the KubeEnforcer SCC. It is cluster-scoped and has no owner, so the garbage
+// collector doesn't delete it. Outside OpenShift the SCC kind doesn't exist, which counts as removed.
+func (r *AquaKubeEnforcerReconciler) removeKubeEnforcerSCC() error {
+	scc := &unstructured.Unstructured{}
+	scc.SetGroupVersionKind(schema.GroupVersionKind{Group: "security.openshift.io", Version: "v1", Kind: "SecurityContextConstraints"})
+	scc.SetName(consts.AquaKubeEnforcerSCCName)
+	err := r.Client.Delete(context.TODO(), scc)
+	if err == nil {
+		log.Info("Successfully removed SCC", "SCC.Name", consts.AquaKubeEnforcerSCCName)
+		return nil
+	}
+	if errors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	return err
 }
 
 func (r *AquaKubeEnforcerReconciler) addKubeEnforcerRole(cr *operatorv1alpha1.AquaKubeEnforcer) (reconcile.Result, error) {
@@ -1278,6 +1325,10 @@ func (r *AquaKubeEnforcerReconciler) installAquaTrivy(cr *operatorv1alpha1.AquaK
 
 func (r *AquaKubeEnforcerReconciler) KubeEnforcerFinalizer(cr *operatorv1alpha1.AquaKubeEnforcer) error {
 	reqLogger := log.WithValues("KubeEnforcer Finalizer Phase", "Remove KE-Webhooks")
+
+	if err := r.removeKubeEnforcerSCC(); err != nil {
+		return err
+	}
 	reqLogger.Info("Start removing ValidatingWebhookConfiguration")
 
 	// Check if this ValidatingWebhookConfiguration exists

@@ -63,6 +63,7 @@ const (
 	AquaKubeEnforcerValidatingWebhookConfigurationName = "kube-enforcer-admission-hook-config"
 	AquaKubeEnforcerClusterRoleName                    = "aqua-kube-enforcer"
 	AquaKubeEnforcerClusterRoleBidingName              = "aqua-kube-enforcer"
+	AquaKubeEnforcerSCCName                            = "aqua-kube-enforcer-scc"
 
 	// AquaStarboardSAClusterReaderRoleBind is Openshift cluster role binding between aqua-starboard-sa and ClusterReaderRole
 	AquaStarboardSAClusterReaderRoleBind = "aqua-starboard-sa-cluster-reader-crb"
