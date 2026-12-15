@@ -292,69 +292,6 @@ func (enf *AquaTrivyHelper) CreateTrivyOperatorConfigMap(namespace string) *core
 	}
 }
 
-func (enf *AquaTrivyHelper) CreateTrivyOperatorSettingsConfigMap(namespace string) *corev1.ConfigMap {
-	labels := map[string]string{
-		"app.kubernetes.io/name":       "trivy-operator",
-		"app.kubernetes.io/instance":   "trivy-operator",
-		"app.kubernetes.io/version":    consts.TrivyVersion,
-		"app.kubernetes.io/managed-by": "trivy-operator",
-	}
-	return &corev1.ConfigMap{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "v1",
-			Kind:       "ConfigMap",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "trivy-operator-config",
-			Namespace: namespace,
-			Labels:    labels,
-		},
-		Data: map[string]string{
-			"OPERATOR_LOG_DEV_MODE":                                      "false",
-			"OPERATOR_SCAN_JOB_TTL":                                      "",
-			"OPERATOR_SCAN_JOB_TIMEOUT":                                  "5m",
-			"OPERATOR_CONCURRENT_SCAN_JOBS_LIMIT":                        "10",
-			"OPERATOR_CONCURRENT_NODE_COLLECTOR_LIMIT":                   "1",
-			"OPERATOR_SCAN_JOB_RETRY_AFTER":                              "30s",
-			"OPERATOR_BATCH_DELETE_LIMIT":                                "10",
-			"OPERATOR_BATCH_DELETE_DELAY":                                "10s",
-			"OPERATOR_METRICS_BIND_ADDRESS":                              ":8080",
-			"OPERATOR_METRICS_FINDINGS_ENABLED":                          "true",
-			"OPERATOR_METRICS_VULN_ID_ENABLED":                           "false",
-			"OPERATOR_HEALTH_PROBE_BIND_ADDRESS":                         ":9090",
-			"OPERATOR_PPROF_BIND_ADDRESS":                                "",
-			"OPERATOR_VULNERABILITY_SCANNER_ENABLED":                     "false",
-			"OPERATOR_SBOM_GENERATION_ENABLED":                           "false",
-			"OPERATOR_CLUSTER_SBOM_CACHE_ENABLED":                        "false",
-			"OPERATOR_VULNERABILITY_SCANNER_SCAN_ONLY_CURRENT_REVISIONS": "true",
-			"OPERATOR_SCANNER_REPORT_TTL":                                "",
-			"OPERATOR_CACHE_REPORT_TTL":                                  "120h",
-			"CONTROLLER_CACHE_SYNC_TIMEOUT":                              "5m",
-			"OPERATOR_CONFIG_AUDIT_SCANNER_ENABLED":                      "true",
-			"OPERATOR_RBAC_ASSESSMENT_SCANNER_ENABLED":                   "true",
-			"OPERATOR_INFRA_ASSESSMENT_SCANNER_ENABLED":                  "false",
-			"OPERATOR_CONFIG_AUDIT_SCANNER_SCAN_ONLY_CURRENT_REVISIONS":  "true",
-			"OPERATOR_EXPOSED_SECRET_SCANNER_ENABLED":                    "false",
-			"OPERATOR_METRICS_EXPOSED_SECRET_INFO_ENABLED":               "false",
-			"OPERATOR_METRICS_CONFIG_AUDIT_INFO_ENABLED":                 "false",
-			"OPERATOR_METRICS_RBAC_ASSESSMENT_INFO_ENABLED":              "false",
-			"OPERATOR_METRICS_INFRA_ASSESSMENT_INFO_ENABLED":             "false",
-			"OPERATOR_METRICS_IMAGE_INFO_ENABLED":                        "false",
-			"OPERATOR_METRICS_CLUSTER_COMPLIANCE_INFO_ENABLED":           "false",
-			"OPERATOR_WEBHOOK_BROADCAST_URL":                             "",
-			"OPERATOR_WEBHOOK_BROADCAST_TIMEOUT":                         "30s",
-			"OPERATOR_WEBHOOK_BROADCAST_CUSTOM_HEADERS":                  "",
-			"OPERATOR_SEND_DELETED_REPORTS":                              "false",
-			"OPERATOR_PRIVATE_REGISTRY_SCAN_SECRETS_NAMES":               "{}",
-			"OPERATOR_ACCESS_GLOBAL_SECRETS_SERVICE_ACCOUNTS":            "true",
-			"OPERATOR_BUILT_IN_TRIVY_SERVER":                             "false",
-			"TRIVY_SERVER_HEALTH_CHECK_CACHE_EXPIRATION":                 "10h",
-			"OPERATOR_MERGE_RBAC_FINDING_WITH_CONFIG_AUDIT":              "false",
-			"OPERATOR_CLUSTER_COMPLIANCE_ENABLED":                        "false",
-		},
-	}
-}
-
 func (enf *AquaTrivyHelper) CreateTrivyPoliciesConfigMap(namespace string) *corev1.ConfigMap {
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "trivy-operator",
